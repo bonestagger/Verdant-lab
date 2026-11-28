@@ -1,0 +1,83 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() {
+      return request.auth != null && request.auth.token.email_verified == true;
+    }
+
+    function myEmail() {
+      return request.auth.token.email.lower();
+    }
+
+    function isOwner() {
+      return signedIn() && myEmail() == 'sidhantminda@gmail.com';
+    }
+
+    function isMember() {
+      return signedIn() &&
+        exists(/databases/$(database)/documents/members/$(myEmail()));
+    }
+
+    function myRole() {
+      return get(/databases/$(database)/documents/members/$(myEmail())).data.role;
+    }
+
+    function canControl() {
+      return isOwner() || (isMember() && myRole() in ['owner', 'controller']);
+    }
+
+    function isValidMember(data) {
+      return data.keys().hasAll(['role', 'email']) &&
+        data.keys().hasOnly(['role', 'name', 'email', 'addedAt']) &&
+        data.role in ['owner', 'controller', 'viewer'] &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 254 &&
+        (!('name' in data) || (data.name is string && data.name.size() <= 100));
+    }
+
+    function isValidDeviceConfig(data) {
+      return data.keys().hasAll(['keyHash', 'createdAt']) &&
+        data.keys().hasOnly(['keyHash', 'createdAt']) &&
+        data.keyHash is string && data.keyHash.size() == 64 &&
+        data.createdAt is number;
+    }
+
+    function isValidUserPrefs(data) {
+      return data.keys().hasOnly(['tempUnit', 'themePref', 'plantName', 'voiceSettings', 'customStages', 'updatedAt']) &&
+        (!('tempUnit' in data) || data.tempUnit in ['C', 'F']) &&
+        (!('themePref' in data) || data.themePref in ['dark', 'light', 'system']) &&
+        (!('plantName' in data) || (data.plantName is string && data.plantName.size() <= 100)) &&
+        (!('customStages' in data) || (data.customStages is list && data.customStages.size() <= 4));
+    }
+
+    // Approved members: owner manages everyone; a signed-in user may read only their own doc.
+    match /members/{memberEmail} {
+      allow read: if isOwner() || (signedIn() && memberEmail == myEmail());
+      allow create, update: if isOwner() && isValidMember(request.resource.data);
+      allow delete: if isOwner() && memberEmail != 'sidhantminda@gmail.com';
+    }
+
+    // Device key SHA-256 hash: owner only.
+    match /config/device {
+      allow read: if isOwner();
+      allow create, update: if isOwner() && isValidDeviceConfig(request.resource.data);
+      allow delete: if false;
+    }
+
+    // Greenhouse settings revision: approved members may read; owner & controllers may write.
+    match /config/settings {
+      allow read: if isOwner() || isMember();
+      allow create, update: if canControl();
+      allow delete: if false;
+    }
+
+    // Private per-user preferences.
+    match /users/{uid} {
+      allow read: if signedIn() && request.auth.uid == uid && (isOwner() || isMember());
+      allow create, update: if signedIn() && request.auth.uid == uid
+        && (isOwner() || isMember())
+        && isValidUserPrefs(request.resource.data);
+      allow delete: if false;
+    }
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "name": "Green Gardener",
+  "description": "Greenhouse Node 01: live dashboard, remote control, health scanner, analytics, and Amy voice/chat assistant for an ESP32 automatic greenhouse.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

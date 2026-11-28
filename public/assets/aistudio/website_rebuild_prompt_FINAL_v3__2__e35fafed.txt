@@ -1,0 +1,1545 @@
+Build a complete, working, responsive **full-stack** web app called **Green Gardener** (shown in the UI as "Greenhouse Node 01"): a live dashboard and remote control for an automatic greenhouse run by an ESP32 microcontroller, with a floating AI assistant named **Amy** that you can chat with by typing or by voice.
+
+**How it is built.** The app has a small **Express server** (Node + TypeScript) and a React front end. The **ESP32 talks to the server over HTTPS**: every 3 seconds it sends its readings, and the server's reply carries any new commands and settings. The website talks to the same server. People sign in with **Google (Firebase Authentication)**, and the owner decides who may see or control the greenhouse. Data is kept in **Cloud Firestore**. There is **no MQTT and no separate broker**. Use the Firebase integration of Google AI Studio (Authentication + Firestore) and the Firebase Admin SDK on the server.
+
+**Secrets.** Two secrets are set in the AI Studio Secrets panel and are read **only on the server** (`process.env`): `GEMINI_API_KEY` and `OWNER_EMAIL` (the Gmail address of the owner). Never put a secret in front-end code, in a log, or in the repository. The ESP32's own secret, the *device key*, is created inside the app (section 9). Two further secrets are **optional** and switch on phone alerts through Telegram: `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID`. If either is missing, phone alerts are simply off and nothing else changes.
+
+The app must also have a **Demo mode** with simulated data that needs no login and no hardware.
+
+I have attached **four screenshots** of the exact design I want: (1) the Analytics tab, (2) Amy's floating widget in the bottom-right corner, (3) the Dashboard tab, (4) the Controls tab. **Copy their layout, spacing, typography and colour scheme as closely as you can.** The screenshots are the authority for how things look. This text is the authority for what the app does and for which hardware exists. A few things in the screenshots do not exist on my hardware, so follow this text there (the list is in section 1b).
+
+Build everything in one go. Do not ask me questions; use sensible defaults where something is not specified. When you finish, give me a short list of how to test it. At the end of this message there is an **Acceptance checklist**: check every item before you finish and fix anything that fails.
+
+The user is a young student building this as a school project, so keep all wording simple, friendly and clear.
+
+## 1. Visual design (match the screenshots)
+
+**Mood:** a dark, modern "mission-control" look for a greenhouse. Near-black navy background with a very faint square grid pattern, soft dark cards with thin borders, white highlights for the active item, and small coloured accents for status.
+
+**Colour tokens** (approximate, tune them by eye against the screenshots):
+- Page background `#0a0c14` with a faint grid of 1 px lines at about 4 % white
+- Card background `#12151f`, inner tile background `#181c29`, borders `#232838` (1 px), card radius 16-20 px, tile radius 12 px
+- Primary text `#f3f5f9`, muted text `#8d95a8`
+- **Active / selected** elements: solid off-white `#eef1f5` background with dark text (see the active stage tile, the active tab underline, the 24h range button, the "Amy Assistant" pill, the "Save Current" button)
+- Status colours: green `#34d399` (OK, online, optimal), amber `#f59e0b` (warning, limit lines), red/salmon `#f87171` (alert, dry, temperature line), blue `#38bdf8` (humidity, water), light green `#4ade80` (soil), yellow `#facc15` (light)
+- Light theme: provide a clean light version of the same tokens, but **dark is the default**.
+
+**Typography:** a clean sans-serif (Inter or similar) for headings and body text; a monospace font (JetBrains Mono or IBM Plex Mono) for small labels, units, numbers in chips, section titles in capitals ("ENVIRONMENT STAGE PROFILES", "LIVE ENVIRONMENTAL TELEMETRY"), and the "Live Reading" bar. Big readings (24.0, 65, 26.5) are large, bold, with a small muted unit next to them.
+
+**Icons:** a consistent thin-line icon set (Lucide or similar): thermometer, droplets, sprout, sun, wifi, bell, layers, flask, wind, mic, check.
+
+**Components to reuse:** Card (with title row), Chip (small rounded label, mono text), Segmented control (like 1h / 24h / 7d), Stat card, Toggle, Slider (thin white track, round white thumb), Toast, Modal, Dropdown.
+
+### 1b. Things in the screenshots that my hardware does not have (follow this text instead)
+- **No grow light.** Leave out the Grow Light card, the Light quick-action button, the light presets (Balanced, Growth Blue, Bloom Red, Warm Sun), the "PAR" chips and the "Target Light Level" slider.
+- **Light is a percentage, not lux.** The light sensor is a simple photoresistor, so show the "Illuminance" card as **LIGHT LEVEL** in **%**.
+- **Fertiliser is dosed by time, not millilitres.** Use seconds ("2 s / dose"), not ml.
+- **The lid has two positions only:** sealed (0°) and open (90°). No 20° or 45° presets and no angle slider.
+- **No latency number.** Show "Last update: 3 s ago" instead. Device ID, IP address, firmware and signal are real (they come in the telemetry).
+- **No camera feed.** That feature has been removed.
+
+## 2. App shell (header, tabs, menus)
+
+**Header** (same on every tab, matches the screenshots):
+- Left: a white rounded square with the mono text "G01", then two lines: **"Greenhouse Node 01"** (bold) and a mono caption with a coloured dot: `● BUS STREAMING · Sidhant`. The dot and words show the connection state: green "BUS STREAMING" when the ESP32 has synced with the server in the last 15 seconds, amber "CONNECTING" while the first state is loading, red "BUS OFFLINE" when the ESP32 has not synced for 15 seconds or the server cannot be reached, blue "DEMO DATA" in Demo mode. When the device reports a safety lockout (`fault` is not `"none"`, section 2c) add a red pulsing `● LOCKED` after the status words; it wins over "BUS STREAMING". The name after the dot is the signed-in person's Google **first name** (in Demo mode: "demo").
+- Centre: exactly **four tabs**: **Dashboard, Controls, Health Scanner, Analytics**. The active tab is white text with a white underline.
+- Right, in a row: a mono chip **`Wifi | -64dBm`** (uses `rssi`; shows `Wifi | --` when offline; clicking it opens Settings > Device); a white pill button **"Amy Assistant"** with Amy's little face, which opens Amy's chat panel; a **bell** icon button with a red dot when there are unread alerts (opens a dropdown list of alerts, with "Mark all as read"); a **sun/moon** icon button that toggles dark/light theme; and a **user chip** (the person's Google profile photo as a round avatar, with their initial as a fallback, plus their first name) that opens the **Settings menu** (section 8).
+- On phones (under 768 px) move the four tabs into a bottom navigation bar, and shrink the header to the logo, the status dot, the bell and the user chip.
+
+There is **no Build Guide tab**. The Build Guide lives only inside the Settings menu (section 8).
+
+## 2b. Sign-in, roles and access
+
+Only people the owner has approved may see or control the greenhouse. **Every permission check happens on the server**, never only in the browser.
+
+**Roles**
+
+| Role | Can do |
+|------|--------|
+| **Owner** | Everything: see data, control the greenhouse, create the device key, add or remove people |
+| **Controller** | See data and control the greenhouse (pumps, lid, mode, setpoints) |
+| **Viewer** | See data only. All controls are disabled and show "View only" |
+
+The owner is the one Google account whose email equals the secret `OWNER_EMAIL` (compare in lower case, trimmed, and only if Google says the email is verified). Everybody else must be added by the owner, by email address.
+
+**Screens and flow**
+1. **Login screen** (nobody signed in), in the same dark style: the Green Gardener logo, one white button **"Continue with Google"** (with the Google "G"), and a smaller button **"Try Demo mode (no login)"**. Demo mode needs no account and never calls the server's data endpoints.
+2. **Sign-in method:** Firebase Auth `GoogleAuthProvider` with `signInWithPopup`; fall back to `signInWithRedirect` if the popup is blocked or fails (this can happen in previews). Keep the person signed in across page reloads. Give friendly messages for: popup closed ("You closed the sign-in window. Try again."), popup blocked, no internet, and `auth/unauthorized-domain` ("This website address is not approved for login yet. The owner must add it in Firebase > Authentication > Settings > Authorized domains.").
+3. **After sign-in** the front end calls `GET /api/me` with the Firebase ID token (`Authorization: Bearer <token>`). The server verifies the token with the Firebase Admin SDK (`verifyIdToken`, and requires `email_verified`), then returns `{ "role", "name", "email", "photoUrl" }`, or **403** `{ "error": "not_approved" }`. If the email equals `OWNER_EMAIL`, the server creates or updates `members/{email}` with role `owner` and returns role `owner`. If `OWNER_EMAIL` is not set, show an **"Owner not set up"** page that says: "Add the secret OWNER_EMAIL in the AI Studio Secrets panel."
+4. On **403** show the **"Access pending"** screen: the person's photo, name and email, the sentence "Ask the owner of this greenhouse to add this email address.", a **Copy my email** button, a **Try Demo mode** button and a **Sign out** button. Never show any greenhouse data here.
+5. Approved people see the normal app. Refresh the ID token automatically. If the server ever answers **401**, sign the person out gently with a message.
+6. **Sign out** (Settings > Profile): stop polling, clear all data from memory, return to the Login screen.
+
+**What each role sees**
+- The header shows the person's photo and first name. Settings shows a small mono role badge (OWNER / CONTROLLER / VIEWER).
+- **Viewers:** on the Controls tab and in the Dashboard quick actions, the Water, Fertilizer and Lid buttons, the mode switch, the stage profile Apply buttons, the setpoint sliders, Save and STOP PUMPS are all disabled and greyed out, with the note "View only. Ask the owner for control access." Amy still works, but her answers must say that the person cannot control the greenhouse.
+- **Settings > Access (owner only):** a list of everyone in `members` (name or email, role, date added); an **Add person** form (email address + role dropdown: Controller or Viewer); change a person's role; **Remove** with a confirmation. Store emails in lower case and trimmed. The owner cannot be removed or demoted.
+- Amy's hidden context also gets the person's first name and role.
+- On the Login and Access-pending screens show Amy's floating widget disabled, with the tooltip "Sign in to chat with Amy".
+
+## 2c. Safety lockout (the failsafe) in the app
+
+The ESP32 has a **safety lockout**: when it finds a serious problem it stops every automatic action (pumps and lid), keeps the manual buttons working, and reports it with the telemetry field `fault` (`"none"` when fine, otherwise `soil_sensor`, `dht_sensor`, `no_effect`, `water_limit` or `crash_loop`). It stays locked, even after a power cut, until a person clears it. The app must make this impossible to miss.
+
+1. **Red banner:** whenever `fault` is not `"none"`, show a full-width red banner pinned under the header on **every tab** (and above the Settings drawer), with a warning icon, bold mono capitals **AUTOMATIC MODE STOPPED**, the title and a one-sentence explanation, a short **"What to check"** list, and two buttons: **"I fixed it - restart automatic mode"** (asks "Only do this after you have checked the wiring. If the problem is still there it will lock again." and then sends `{"cmd":"clearFault"}`; disabled for Viewers and when the device is offline, with the usual short note) and **"Ask Amy"** (opens Amy's panel with "My greenhouse is locked. Please help me find the problem."). The banner cannot be dismissed while the lockout is active. On phones it can collapse to one line that expands on tap.
+2. **Texts for each fault** (use exactly these):
+
+| `fault` | Title | What happened | What to check |
+|---------|-------|---------------|---------------|
+| `soil_sensor` | Soil sensor not reading | The soil sensor gave an impossible reading for about 10 seconds. | The signal wire on GPIO 34, its 3V3 and GND wires, any broken or loose wire. |
+| `dht_sensor` | DHT22 not reading | The temperature and humidity sensor gave no valid reading for about 10 seconds. | The data wire on GPIO 4, its 3V3 and GND wires, the pull-up resistor. |
+| `no_effect` | Watering is not wetting the soil | Three automatic waterings in a row did not make the soil wetter. | Is the pump pumping? Is the tube kinked or out of the tank? Does the tube reach the soil? Is the sensor in the right place? Relay wiring. |
+| `water_limit` | Daily watering limit reached | The soil was dry again after the 8 automatic waterings allowed in one day. | A leaking tube, a sensor that is not in the soil, or a wrong calibration. |
+| `crash_loop` | ESP32 keeps restarting | The ESP32 crashed or lost power 3 times in a row. | The power adapter, loose power wires, the 1000 µF capacitor, a servo that is stuck. |
+
+3. **Everywhere else:** the mode chip on the Dashboard and the IRRIGATION chip on Controls turn red and say `LOCKED`; the Health Scanner shows a Fault row (section 6); the Plant Health Score is capped at 40 (section 6); Amy's context (section 3) includes `fault` so she can explain it, but she never sends `clearFault` herself.
+4. **Alerts on this device:** in Settings > Notifications the person can switch on **browser notifications** (ask for permission only after they press an "Enable" button) and **alert sound**. While the app is open, a new lockout or the device going offline then shows a browser notification and plays a short beep (Web Audio).
+5. **Demo mode:** Settings > Notifications has a **"Simulate a fault"** drop-down (visible only in Demo mode) so the banner can be previewed without hardware.
+
+## 3. Amy, the floating AI assistant (always visible)
+
+Amy is **always on screen in the bottom-right corner, on every tab, on top of everything**, including when the Settings menu or the Build Guide is open. Never hide or remove her.
+
+**The widget (see screenshot 2):**
+- A round white avatar (about 64 px) with a friendly face: two dark oval eyes, a small smile, soft pink cheeks, and a tiny green sprout or dot on top. A small **green status dot** sits on the top-right of the avatar (green = ready, amber = thinking, blue = listening).
+- To the **left** of the avatar sits a dark rounded-square **microphone button** (about 48 px) with a thin-line mic icon.
+- Clicking the **avatar** (or the "Amy Assistant" button in the header, or the "Amy Agronomist" card on the Dashboard) opens/closes Amy's **chat panel**.
+- Clicking the **mic button** starts **voice chat mode**.
+- On phones, lift the widget above the bottom navigation bar so nothing overlaps.
+
+**Chat panel:** a dark card (about 380 px wide, 70 % of the screen height at most) that opens just above the widget, with a header (small face, "Amy · Agronomist", status dot, a speaker icon to mute/unmute spoken replies, a close button), a scrolling message list, 4 quick-question chips ("How is my plant doing?", "Should I water now?", "Why is the lid open?", "Explain my settings"), and an input row (text box, mic button, send button). Remember the conversation while the app is open (keep the last 10 messages as context), and show a typing indicator while Amy is thinking, plus a friendly error with a Retry button if a call fails.
+
+**Voice chat mode:**
+- Use the browser's **Web Speech API**: `SpeechRecognition` (or `webkitSpeechRecognition`) to listen and `speechSynthesis` to speak. Do not use any paid speech service.
+- Flow: press the mic once, Amy listens (avatar gets a pulsing ring, the panel shows live captions of what is being heard), then the finished sentence is sent to Gemini, Amy's answer is shown in the panel **and read aloud**, and then she **automatically listens again** (hands-free conversation). Pressing the mic again, saying "stop", or pressing Esc ends voice mode. Tapping the avatar while Amy is speaking stops her speech.
+- Visible states: Listening, Thinking, Speaking (animate the mouth or show a small sound-wave).
+- Voice settings live in Settings > Voice: speak replies on/off, voice picker, speed, and a language dropdown with common languages that defaults to the browser's language. Amy answers in the language the user writes or speaks in.
+- If speech recognition is not supported (for example Firefox) or the microphone permission is denied, show a clear, friendly message ("Voice chat works best in Chrome or Edge. You can still type to Amy.") and keep the text chat working.
+- In voice mode, Amy's replies must be short (1-3 plain sentences, no markdown, no lists, no emojis) because they are read aloud.
+
+**Amy's brain (Gemini, on the server):**
+- All Gemini calls go through the **server** (`POST /api/ai/chat`), which uses the `GEMINI_API_KEY` secret and the latest Gemini Flash model. The front end never sees the key. Any approved person (any role) may call it. In Demo mode Amy answers with a few friendly canned replies instead (no server call).
+- The front end sends only: the new message, the last 10 chat messages, the plant name, the name of the active stage profile (if any) and whether voice mode is on. **The server builds the hidden context itself** from its own data, so it cannot be faked, and sends it as the system instruction:
+  1. The role: *"You are Amy, the friendly agronomy assistant of a student's ESP32 smart greenhouse called Green Gardener. Use simple, clear language and short answers. Use the data below. If the data is missing, offline, or looks wrong, say so honestly instead of guessing. Never tell the user to do anything unsafe with electricity, water near electronics, or chemicals. You cannot control the greenhouse yourself: if the user wants something done (water, fertiliser, lid, mode), tell them which button to press on the Controls tab."*
+  2. The **latest telemetry** and whether the device is online (and when it was last seen).
+  3. The **current settings**, the table of allowed ranges (section 9), and the active stage profile (if any).
+  4. The **last 20 events**.
+  5. A **summary of the last 6 hours**: minimum, maximum and average of temperature, humidity, soil and light, and how many times each pump ran.
+  6. The **hardware description** (section 10) and the **pin table** (section 8).
+  7. The plant the user is growing (a small "What plant are you growing?" text field at the top of the chat panel, saved in the person's `users/{uid}` Firestore document, with localStorage as a fallback; if empty, Amy should ask).
+  8. Whether the user is in voice mode (so she keeps answers short and plain).
+  9. The person's first name and role.
+- **Suggested settings:** if Amy recommends changing settings, tell her to put them in ONE fenced code block labelled `settings` containing JSON with only keys from the settings table and values inside the allowed ranges. The app must detect that block, hide the raw JSON, and show a card "Suggested settings" with the values and an **"Apply to Settings"** button. The button only fills the setpoints on the Controls tab and switches to that tab; it never sends anything by itself. Ignore any value outside the allowed ranges.
+
+## 4. Dashboard tab (see screenshot 3)
+
+Layout, top to bottom:
+
+1. **ENVIRONMENT STAGE PROFILES** card (layers icon, mono capitals title, white **"+ Save Current"** button on the right). Four tiles in a row (2 x 2 on phones): **Germination, Vegetative, Flowering, Seedling** (each tile shows a small mono label like "GERMINATION", a bold name like "Germination Mode", and a muted line with its temperature and humidity range, for example "24-28°C · 75-85%"). The active tile is white with dark text and a "✓ ACTIVE" tag. Below the tiles, one line shows the description of the active stage (bold mono stage name, then the text) and small chips with its temperature range, humidity range and soil threshold. Stage values are in section 7. Custom profiles the user saves appear as extra tiles after the four.
+2. **Two columns** (stack on phones):
+   - **Left column:**
+     - **Greenhouse Chamber Replica** card with two chips: `Servo Vent: 0°` and the mode chip `Auto mode` / `Manual mode`. Inside is a live animated drawing (SVG) of the greenhouse: a house outline with a gable roof, a lid bar on top hinged on a small "SERVO" block on the left that **rotates between 0° (sealed, flat) and 90° (open)** to match the telemetry, a soft light glow from above whose brightness follows the `light` value, a small plant in the middle at the bottom (drooping and slightly yellow if the soil is dry, perky if it is fine), blue water drops falling when the water pump is on and amber drops when the fertiliser pump is on, and a thin bar under the plant labelled `Soil: 26.54%`. Small labels on the drawing: `Light: 85%` (top centre) and `Lid: Sealed (0°)` or `Lid: Open (90°)` (top right). Under the drawing, three quick-action buttons in a row: **Water**, **Fertilizer** and **Lid: 0°** (toggles the lid). A button looks white/active while its action is running. These use the same safety rules as the Controls tab.
+     - **ESP32 Controller & Network** card with a green `● Bus Active` indicator (amber/red when connecting/offline) and `Last update: 3 s ago` on the right. Four small tiles: **Device ID** (`id`), **IP Address** (`ip`), **Firmware** (`fw`, shown like `v3.2.1`), **Signal (RSSI)** (`rssi` in dBm, green when strong). Show "--" if a value is missing.
+   - **Right column:**
+     - Header row: mono capitals **LIVE ENVIRONMENTAL TELEMETRY** with the small caption "Calibrated ESP32 Bus", and a white **"Switch to °F"** button (it toggles to "Switch to °C"; remembered in localStorage; only changes what is displayed, commands always use °C).
+     - A 2 x 2 grid of **stat cards**, each with an icon, a mono capitals label, a status tag in the top-right, a big number with a small unit, a thin divider and a bottom row:
+       - **AIR TEMP** (thermometer, big number in °C or °F). Tag: green `In Spec` when inside the active stage's temperature range (or below the "open lid above" setting if no stage is active), amber `Hot` or `Cool` otherwise. Bottom row: `Target Range` with the range.
+       - **HUMIDITY** (droplets, `% RH`). Tag: green `Optimal`, amber `High` or `Low`. Bottom row: `Target Range`.
+       - **SOIL MOISTURE** (sprout, `% VWC`). Tag: red with a warning triangle `Dry (Water)` when below the dry threshold, green `Optimal` in the middle, blue `Wet` above 80 %. Bottom row: `Threshold` with `Pump < 35%` (uses the real setting).
+       - **LIGHT LEVEL** (sun, `% light`). Tag: `Dark` (under 20), `Dim` (under 50), green `Nominal`, `Bright` (over 85). Bottom row: `Sensor` with `Photoresistor (LDR)`.
+       - Show "--" and an amber `No data` tag when a value is missing (for example `temp` is `null`).
+     - **Extra readout row** under the 2 x 2 grid: four small chips in one row (2 x 2 on phones), same dark style, mono capitals label and a value: **SOIL TEMP** (`soilTemp` in the chosen °C/°F unit, `--` if null: the probe is optional), **VPD** (`vpd` with `kPa`, `--` if null; a small tag: `Low` under 0.4, green `Ideal` from 0.8 to 1.2, `High` over 1.6, otherwise `OK`), **WATER TANK** and **FERT TANK** (`waterTank` / `fertTank`: green `OK` when true, red `EMPTY` when false; add a pulsing red dot when empty).
+     - Two small cards side by side under the stats: **ACTUATORS: "Climate Controls"** with the line "Irrigation, lid & nutrient dosing" (clicking it opens the Controls tab) and **LIVE ADVISOR: "Amy Agronomist"** with the line "Voice & telemetry advice" (clicking it opens Amy's panel).
+
+## 5. Controls tab (see screenshot 4)
+
+1. The same **ENVIRONMENT STAGE PROFILES** card as on the Dashboard (shared component).
+2. **Two columns** (stack on phones):
+   - **Left column** cards:
+     - **IRRIGATION** (title in mono capitals, plus a clickable chip on the right showing `● Auto Loop Active` in auto mode or `Manual Mode` in manual mode, or a red `● LOCKED - auto stopped` when `fault` is not `"none"`; clicking it switches the mode with a confirmation). Inside: a row **"Irrigation Water Pump"** with the caption `5 s cycle` (uses `waterSeconds`) and a white **"Water Now"** button (runs the pump for the configured seconds). Under it a small slider "Run for: 5 s" (1 to `maxPumpSeconds`) to change the manual run time.
+     - **Liquid Fertilizer Dosing Pump** card with a chip `2 s / dose`, a short description, a row **"Liquid Plant Nutrient"** with a white **"Dose Fertilizer"** button, and a slider "Dose time: 2 s" (1 to `maxPumpSeconds`).
+     - **Humidity Exhaust Lid (Servo Motor)** card with an `0° aperture` / `90° aperture` chip, a short description ("Controls the physical servo angle of the lid to regulate humidity. Opening the lid lets out extra humidity and heat; sealing it keeps moisture inside."), a status row `Sealed Chamber (0°)` / `Open Chamber (90°)` with a white button `Open Lid (90°)` / `Seal Lid (0°)`, two preset buttons **0° Seal** and **90° Open** (the active one is white), and the line `Auto-Humidity Action:` with the real rule on the right, for example `Opens above 80% or 30°C · Closes below 70% and 27°C`. Using the lid buttons switches the greenhouse to manual mode (show a small note about this).
+     - **Soil Sensor Calibration** card (mono capitals title, a small caption "Stored on the ESP32"). A short numbered how-to: 1. "Take the soil sensor out and hold it in the air for 5 seconds, then press **Save DRY point**." 2. "Put the sensor in a glass of water up to the line for 5 seconds, then press **Save WET point**." Show three small readouts: `Live raw` (`soilRaw`), `Dry point` (`calDry`), `Wet point` (`calWet`). The two buttons send `{"cmd":"calibrate","target":"soilDry"}` and `{"cmd":"calibrate","target":"soilWet"}` (section 9.3) after a confirmation. Show a toast "Calibration sent. Check the numbers in a few seconds." and an inline note that the device refuses a result where dry is not at least 300 above wet. Disabled for Viewers and when the device is offline, like every control.
+   - **Right column:** one card **"Climate Target Setpoints"** with the caption "Synced with device" (turns amber "Unsaved changes" when the user edits anything). It holds a list of slider rows, each with a label on the left, the value on the right and a slider underneath (small grey helper text where useful):
+     1. **Open lid above (temperature)** (`tempOpenC`, shown in the chosen °C/°F unit)
+     2. **Close lid below (temperature)** (`tempCloseC`)
+     3. **Open lid above (humidity)** (`humOpenPct`), helper text "Lid servo automatically opens to let out humidity if the chamber goes above this"
+     4. **Close lid below (humidity)** (`humClosePct`)
+     5. **Water when soil drops below** (`soilDryPct`)
+     6. **Watering time per cycle** (`waterSeconds`)
+     7. **Fertiliser dose time** (`fertSeconds`)
+     8. **Fertiliser every** (days; the device uses hours, so send days x 24)
+     Under the sliders: **Save to greenhouse** (white) and **Revert** buttons. Save sends only the changed keys to the server (`POST /api/settings`). Use the allowed ranges in section 9; show a clear warning and block saving if a "close" value is not lower than its "open" value.
+3. A big red **STOP PUMPS** button, always visible on this tab (sticks to the bottom of the left column on desktop, and above the bottom bar on phones). It sends the `stop` command (section 9).
+
+**Safety rules for every pump or lid button in the whole app:**
+- Ask for confirmation before a pump run of 10 seconds or more.
+- After pressing a pump button, disable it for 2 seconds so it cannot be spammed.
+- Disable all controls (grey them out with a short "Device is offline" note) when the device is offline. Show a toast after each command is sent.
+- Commands are only sent when the device is Online and the person's role is Controller or Owner (or in Demo mode). The server enforces both.
+- **Empty tanks:** when `waterTank` is false, disable **Water Now** and show the caption "Water tank empty"; when `fertTank` is false, do the same for **Dose Fertilizer** ("Fertiliser tank empty"). The ESP32 also refuses to start the pump, so this is only to explain it to the person.
+
+## 6. Health Scanner tab
+
+A tab that tells the student whether the plant and the electronics are healthy, in the same card style.
+
+1. **Plant Health Score** card: a big ring chart from 0 to 100 with a word (Excellent / Good / Needs attention / Critical). Compute it in the browser: start at 100 and subtract points for temperature outside the target range, humidity outside the target range, soil dry or too wet, sensor faults, an empty tank, and the device being offline. A safety lockout caps the score at 40 and shows the word Critical. Under the ring, a short list "What is affecting the score" with plain advice for each item (for example "Soil is at 22 %, below your 35 % limit. Press Water Now or check the pump.").
+2. **Sensor Scanner** card with a **"Run scan"** button and a "Last scan: time" caption. One row each for: DHT22 temperature and humidity (OK if `temp` is not null; otherwise Fault with "Check the DHT22 wiring on GPIO 4"), Soil sensor (OK if `soilOk`; otherwise Fault with "Check the soil sensor wire on GPIO 34"), Light sensor (Warning if the value has been stuck at 0 or 100 for an hour), Wi-Fi signal (Good / OK / Weak from `rssi`), Device connection (online/offline, last update), Soil temperature probe (OK if `soilTemp` is not null; otherwise Warning with "Optional probe: check the DS18B20 on GPIO 19 and its 4.7 kΩ resistor"), Water tank and Fertiliser tank (OK or Fault "Tank empty: refill it"), Safety lockout (OK, or Fault showing the title from section 2c when `fault` is not `"none"`), Pumps and lid (current state). Each row has a status pill (green OK, amber Warning, red Fault) and a one-line fix tip.
+3. **Ask Amy** button that opens Amy's panel with the message "Please check my plant's health using the latest data."
+4. **Photo check (optional)** card: the user can choose a photo of a leaf (a normal file picker that accepts images; on phones it can open the camera). Send the photo to Gemini together with the same context as Amy's chat and show the answer in three short parts: "What I can see", "Likely causes", "What to try". Add the note: "This is a helpful guess, not a doctor's diagnosis." Do not store the photo; keep it in memory only. This is NOT a live camera feed.
+
+## 7. Environment stage profiles (used on Dashboard and Controls)
+
+Clicking a stage tile opens a small confirmation: "Apply Germination Mode to the greenhouse?" with the list of values it will set and **Apply** / **Cancel**. Apply fills the setpoints and sends them in one `POST /api/settings` request, then marks the tile ACTIVE. A tile stays ACTIVE only while the device's settings still match it; if the user changes a setpoint afterwards, no tile is active and a small chip says "Custom". **"Save Current"** asks for a name and saves the current setpoints as a custom profile in localStorage (up to 4 custom profiles, each with a small delete button).
+
+| Stage | Description | Temp range | Humidity range | tempOpenC | tempCloseC | humOpenPct | humClosePct | soilDryPct | waterSeconds | Fertiliser every |
+|-------|-------------|-----------|----------------|-----------|-----------|-----------|------------|-----------|-------------|-----------------|
+| Germination | High-humidity warm microclimate for seed emergence, radical taproot anchoring, and tender cotyledons. | 24-28 °C | 75-85 % | 28 | 26 | 85 | 78 | 55 | 4 | 60 days |
+| Seedling | Gentle warmth and moderate humidity for young seedlings with tender roots. | 22-25 °C | 65-72 % | 25 | 23 | 72 | 66 | 50 | 4 | 21 days |
+| Vegetative | Balanced climate for fast leaf and stem growth, with steady moisture and good airflow. | 22-26 °C | 55-65 % | 26 | 24 | 65 | 58 | 45 | 5 | 7 days |
+| Flowering | Cooler, drier air to support flowers and fruit and to reduce mould risk. | 20-24 °C | 42-50 % | 24 | 22 | 50 | 44 | 40 | 5 | 10 days |
+
+Show under the tiles: "These are rough starting values. Check your plant's care guide and watch how fast the soil dries. A bigger pot needs a longer watering time." Keep `fertSeconds` unchanged when applying a stage.
+
+## 8. Settings menu (opened from the user chip, also hides the Build Guide)
+
+A drawer or large modal titled **Settings** with these sections (the ones marked "owner" are visible to the owner only):
+- **Profile:** the person's Google photo, name, email, role badge and a **Sign out** button.
+- **Device (owner):** everything needed to connect the ESP32:
+  - **Server address for the ESP32:** show this app's own public address (the page's origin) with a **Copy** button and a **Check** button that opens `/api/health` in a new tab. Under it: "Use the published address of the app, not the editor preview address. The ESP32 needs an address that works without any Google login."
+  - **Device key:** if none exists, a button **"Generate device key"**; if one exists, "Key created on <date>" with a **"Replace key"** button (confirmation: "The ESP32 will stop working until you paste the new key into its code."). A new key is shown **once** in a dialog with a **Copy** button and the warning "Copy it now. You cannot see it again." The server keeps only a SHA-256 hash of the key (section 9).
+  - **Device status:** Online / Offline, last seen time, device ID, IP address, firmware version, signal strength and uptime.
+  - **Setup steps** (short numbered list): 1. Generate the key. 2. Paste the server address and the key into the ESP32 sketch (`SERVER_URL` and `DEVICE_KEY`). 3. Upload the sketch. 4. The status here turns Online within about 10 seconds.
+- **Access (owner):** see section 2b.
+- **Display:** units (°C / °F), theme (Dark / Light / System).
+- **Voice (Amy):** speak replies on/off, voice picker, speed, language.
+- **Notifications:** alerts on/off; browser notifications and alert sound on/off (section 2c); for the **owner** a **Phone alerts (Telegram)** row showing `Connected` or `Not set up` (from `GET /api/notify`) with a **Send test message** button (`POST /api/notify/test`) and a short note "To set it up, add the secrets TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID (see the setup guide)." In Demo mode also the **Simulate a fault** drop-down.
+- **Data:** **Download CSV** of the stored history from the server for the chosen range (time, temp, hum, soil, light).
+- **Build Guide:** a button that opens the Build Guide (below) in a full-screen viewer with a Back button. It is a hidden reference page, **not a tab**.
+- **About:** "Green Gardener v3 - made by a student with an ESP32".
+
+**Build Guide viewer** (read-only, tidy, same card style):
+1. **Parts list** (ESP32 DevKit V1, DHT22, capacitive soil sensor, LDR + 10 kΩ resistor, servo SG90/MG90S, 2 x 5 V mini submersible pumps, 2-channel 5 V relay module, 2 x 1N4007 diodes, 1000 µF capacitor, 5 V 3 A adapter, 0.96" SSD1306 I2C OLED screen, DS18B20 waterproof soil temperature probe + 4.7 kΩ resistor, 2 x float switches (one per tank), common-cathode RGB LED + 3 x 220 Ω resistors, push button for RESET FAULT, 5 V active buzzer + NPN transistor + 1 kΩ resistor).
+2. **Pin table:**
+
+| Part | ESP32 GPIO |
+|------|-----------|
+| DHT22 data | 4 |
+| Soil moisture sensor (AOUT) | 34 |
+| LDR divider | 35 |
+| Servo signal | 18 |
+| Relay IN1 (water pump) | 26 |
+| Relay IN2 (fertiliser pump) | 27 |
+| OLED screen SDA (I2C data) | 21 |
+| OLED screen SCL (I2C clock) | 22 |
+| DS18B20 soil temperature (DATA) | 19 |
+| Water tank float switch | 32 |
+| Fertiliser tank float switch | 33 |
+| RGB status LED red | 25 |
+| RGB status LED green | 14 |
+| RGB status LED blue | 13 |
+| RESET FAULT push button (other leg to GND) | 23 |
+| Alarm buzzer (through an NPN transistor and 1 kΩ resistor) | 17 |
+
+3. **Wiring notes:** everything shares one GND; servo and relay are powered from the 5 V line; sensors and the OLED screen from 3V3; a diode across each pump (stripe to +); the capacitor across the 5 V line; never plug USB and the 5 V adapter into the ESP32 at the same time. Each float switch goes between its GPIO and GND (no resistor; the ESP32's internal pull-up is used, and an unplugged wire counts as an empty tank, which is the safe way). The DS18B20 uses 3V3 and GND, with a 4.7 kΩ resistor between DATA and 3V3. The RGB LED's common pin goes to GND and each colour pin goes through a 220 Ω resistor. The RESET FAULT button goes between GPIO 23 and GND. The buzzer's + goes to the 5 V line, its − to the transistor's collector, the emitter to GND, and GPIO 17 through a 1 kΩ resistor to the base.
+4. **The ESP32 code** in a scrollable code viewer with a **Copy** button (monospace, horizontal scroll, no line wrapping):
+
+```cpp
+/*
+  Green Gardener v3.2 - Automatic Greenhouse Controller
+  ---------------------------------------------------
+  Board : ESP32 DevKit V1 (ESP32-WROOM-32, dual core)
+  Sensors: DHT22 (temp + humidity), capacitive soil moisture, LDR (light),
+           DS18B20 soil temperature probe, 2 tank float switches (water / fertiliser)
+  Outputs: SG90/MG90S servo (lid), relay 1 = water pump, relay 2 = fertiliser pump
+  Screen : 0.96" SSD1306 OLED (128x64, I2C), 3 pages that change every 4 seconds
+  Light  : RGB status LED  (green = all good, yellow = no website, red blinking = problem,
+           blue = a pump is running, fast red = SAFETY LOCKOUT)
+  Safety : SAFETY LOCKOUT. If a sensor stops working, watering does not make the soil wetter,
+           the daily watering limit is hit, or the board keeps crashing, ALL AUTOMATIC actions
+           stop, the buzzer beeps, the OLED shows LOCKED, and the website (and your phone, if
+           Telegram is set up) is told. It stays locked, even after a power cut, until you hold
+           the RESET button for 2 seconds or press "Restart automatic mode" on the website.
+
+  HOW IT TALKS TO THE WEBSITE
+    Every 3 seconds the ESP32 sends one HTTPS message to YOUR website's server
+    (POST /api/device/sync). The message holds the sensor readings, and the server's
+    reply holds any new commands (water, lid...) and new settings. No MQTT, no broker.
+    The message carries a secret DEVICE_KEY, so only your ESP32 is accepted.
+
+  HOW THE TWO CORES ARE USED
+    Core 1 -> controlTask : reads sensors, decides what to do, runs pumps + lid.
+                            It keeps working even if Wi-Fi or the internet dies,
+                            and every pump has its own timer, so a lost connection
+                            can never leave a pump running.
+    Core 0 -> networkTask : Wi-Fi, time (NTP) and the HTTPS sync with the website.
+
+  LIBRARIES TO INSTALL (Arduino IDE -> Tools -> Manage Libraries):
+    - "DHT sensor library" by Adafruit (also install "Adafruit Unified Sensor")
+    - "ESP32Servo" by Kevin Harrington
+    - "ArduinoJson" by Benoit Blanchon (version 7.x)
+    - "OneWire" by Jim Studt / Paul Stoffregen and "DallasTemperature" by Miles Burton
+      (for the DS18B20 soil temperature probe)
+    - "Adafruit SSD1306" and "Adafruit GFX Library" by Adafruit (for the OLED screen;
+      say yes if it offers to install "Adafruit BusIO" too)
+    (WiFi, HTTPClient and Preferences come with the ESP32 board package.)
+  BOARD: install "esp32" by Espressif in Boards Manager, then choose "ESP32 Dev Module".
+
+  Save this file inside a folder named  greenhouse_controller  (Arduino needs the
+  folder name to match the file name).
+
+  NEVER share this file publicly with your Wi-Fi password and DEVICE_KEY filled in.
+*/
+
+#include <WiFi.h>
+#include <WiFiClientSecure.h>
+#include <HTTPClient.h>
+#include <ArduinoJson.h>
+#include <DHT.h>
+#include <ESP32Servo.h>
+#include <Preferences.h>
+#include <time.h>
+#include <stdarg.h>
+#include <Wire.h>
+#include <esp_system.h>
+#include <OneWire.h>
+#include <DallasTemperature.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_SSD1306.h>
+
+// =====================================================================
+// 1. YOUR SECRETS  (fill these in)
+// =====================================================================
+const char* WIFI_SSID = "YOUR_WIFI_NAME";
+const char* WIFI_PASS = "YOUR_WIFI_PASSWORD";
+
+// The address of your PUBLISHED website, with https:// and NO slash at the end.
+// Test it first: open  <address>/api/health  in a browser. It must show {"ok":true,...}
+const char* SERVER_URL = "https://YOUR-APP-ADDRESS.run.app";
+
+// The secret key made by the website: Settings > Device > Generate device key.
+// Paste it here exactly. It is shown only once, so copy it straight away.
+const char* DEVICE_KEY = "PASTE_YOUR_DEVICE_KEY_HERE";
+
+// How often to talk to the website.
+const uint32_t SYNC_INTERVAL_MS = 3000;    // normal
+const uint32_t SYNC_BACKOFF_MS  = 10000;   // wait this long after a failed attempt
+const uint32_t SYNC_TIMEOUT_MS  = 8000;    // give up on one attempt after this long
+const int      MAX_EVENTS_PER_SYNC = 6;    // short messages sent with each sync
+
+// =====================================================================
+// 2. PIN CONFIGURATION
+// =====================================================================
+const int PIN_SOIL        = 34;  // capacitive soil sensor AOUT (ADC1, input only)
+const int PIN_LDR         = 35;  // LDR voltage divider (ADC1, input only)
+const int PIN_DHT         = 4;   // DHT22 data
+const int PIN_SERVO       = 18;  // lid servo signal
+const int PIN_RELAY_WATER = 26;  // relay IN1 -> water pump
+const int PIN_RELAY_FERT  = 27;  // relay IN2 -> fertiliser pump
+const int PIN_SDA         = 21;  // OLED screen data  (I2C SDA)
+const int PIN_SCL         = 22;  // OLED screen clock (I2C SCL)
+const int PIN_WATER_FLOAT = 32;  // water tank float switch (other wire to GND)
+const int PIN_FERT_FLOAT  = 33;  // fertiliser tank float switch (other wire to GND)
+const int PIN_ONE_WIRE    = 19;  // DS18B20 soil temperature probe data (needs 4.7k pull-up to 3V3)
+const int PIN_RGB_R       = 25;  // RGB status LED, red   (common cathode, via 220 ohm)
+const int PIN_RGB_G       = 14;  // RGB status LED, green (via 220 ohm)
+const int PIN_RGB_B       = 13;  // RGB status LED, blue  (via 220 ohm)
+const int PIN_RESET_BTN   = 23;  // RESET-FAULT push button (other leg to GND, hold 2 s)
+const int PIN_BUZZER      = 17;  // alarm buzzer (through a transistor, see the wiring guide)
+
+const uint8_t OLED_ADDR   = 0x3C;  // most 0.96" OLEDs; a few use 0x3D
+
+#define DHTTYPE DHT22
+
+const char* FW_VERSION = "3.2.1";    // shown on the website
+char deviceId[24] = "ESP32-GG";      // filled in setup() from the chip's unique ID
+
+// Relay modules are normally "active LOW": LOW = pump ON, HIGH = pump OFF.
+const int RELAY_ON  = LOW;
+const int RELAY_OFF = HIGH;
+
+// Float switches: wired between the pin and GND, with the internal pull-up turned on.
+// LOW (switch closed, float up) = there is water.  HIGH (open, or wire unplugged) = EMPTY.
+// Unplugged wires count as empty, so the pump is never run dry by mistake.
+// If your float works the other way round, change LOW to HIGH on the next line.
+const int FLOAT_HAS_WATER = LOW;
+
+// =====================================================================
+// 3. CALIBRATION (see the setup guide - run once and note the raw numbers)
+// =====================================================================
+int SOIL_RAW_DRY   = 3200;  // reading with sensor in the AIR   (dry)
+int SOIL_RAW_WET   = 1400;  // reading with sensor in WATER     (wet)
+int LDR_RAW_DARK   = 200;   // reading with the LDR covered
+int LDR_RAW_BRIGHT = 3800;  // reading in bright light
+
+const int LID_CLOSED_ANGLE = 0;
+const int LID_OPEN_ANGLE   = 90;
+
+// =====================================================================
+// 4. SAFETY LIMITS (hard limits, the website cannot go beyond these)
+// =====================================================================
+const int      MAX_PUMP_SECONDS         = 15;                 // longest single pump run
+const uint32_t MIN_WATER_GAP_MS         = 10UL * 60UL * 1000UL; // soak time between auto waterings
+const int      MAX_WATER_RUNS_PER_DAY   = 8;                  // auto waterings per 24 h
+
+// Fault lockout triggers
+const int      FAULT_SENSOR_READS    = 5;           // bad readings in a row (2 s apart) = sensor fault
+const uint32_t WATER_CHECK_DELAY_MS  = 120000UL;    // after watering, wait this long, then check the soil got wetter
+const int      WATER_MIN_RISE_PCT    = 3;           // soil must rise at least this many % points
+const int      WATER_NO_EFFECT_LIMIT = 3;           // this many waterings in a row without effect = fault
+const int      CRASH_LIMIT           = 3;           // this many crash/brown-out restarts in a row = fault
+const uint32_t BTN_HOLD_MS           = 2000;        // hold the RESET button this long
+
+// Anti-flutter / anti-overdose limits
+const uint32_t LID_MIN_DWELL_MS      = 60000UL;     // automatic lid moves at most once a minute
+const uint32_t MIN_FERT_GAP_MS       = 10UL * 60UL * 1000UL;  // at least 10 minutes between fertiliser doses
+
+// =====================================================================
+// 5. SETTINGS (changeable from the website, saved in flash memory)
+// =====================================================================
+struct Settings {
+  int   soilDryPct     = 35;     // water when soil moisture is below this %
+  int   waterSeconds   = 5;      // how long the water pump runs each time
+  int   fertSeconds    = 2;      // how long the fertiliser pump runs each time
+  int   fertEveryHours = 168;    // 168 h = 7 days between fertiliser doses
+  float tempOpenC      = 30.0;   // open lid above this temperature
+  float tempCloseC     = 27.0;   // close lid below this temperature (and humidity ok)
+  float humOpenPct     = 80.0;   // open lid above this humidity
+  float humClosePct    = 70.0;   // close lid below this humidity (and temp ok)
+  bool  autoMode       = true;   // false = manual mode (not saved, always boots in auto)
+};
+
+enum Fault : uint8_t { F_NONE = 0, F_SOIL_SENSOR, F_DHT_SENSOR, F_NO_EFFECT, F_WATER_LIMIT, F_CRASH_LOOP };
+
+struct Telemetry {
+  float tempC    = NAN;
+  float hum      = NAN;
+  int   soilPct  = 0;
+  int   soilRaw  = 0;
+  bool  soilOk   = false;
+  int   lightPct = 0;
+  bool  lidOpen  = false;
+  bool  waterOn  = false;
+  bool  fertOn   = false;
+  float soilTempC = NAN;     // DS18B20 (NAN = probe missing)
+  float vpd       = NAN;     // vapour pressure deficit in kPa (from air temp + humidity)
+  bool  waterTankOk = true;  // true = there is water in the tank
+  bool  fertTankOk  = true;  // true = there is fertiliser in the tank
+  int   calDry   = 3200;     // current soil calibration (raw reading when dry)
+  int   calWet   = 1400;     // current soil calibration (raw reading when wet)
+  Fault fault    = F_NONE;   // F_NONE = fine. Anything else = SAFETY LOCKOUT (automatic mode is stopped)
+};
+
+enum CmdType : uint8_t { CMD_WATER, CMD_FERT, CMD_LID, CMD_MODE, CMD_STOP, CMD_CAL_DRY, CMD_CAL_WET, CMD_CLEAR_FAULT };
+struct Command { CmdType type; int value; };
+struct Event   { char text[96]; };
+
+// =====================================================================
+// 6. GLOBALS
+// =====================================================================
+DHT              dht(PIN_DHT, DHTTYPE);
+Servo            lidServo;
+OneWire          oneWire(PIN_ONE_WIRE);
+DallasTemperature soilProbe(&oneWire);
+Preferences      prefs;
+WiFiClientSecure net;       // used only by the network task
+
+Settings   cfg;            // shared between cores -> protect with LOCK()/UNLOCK()
+uint32_t   settingsRev = 0;  // version number of the settings (changed by the website), protect with LOCK()
+Telemetry  tel;            // shared between cores -> protect with LOCK()/UNLOCK()
+SemaphoreHandle_t dataMutex;
+QueueHandle_t     cmdQueue;    // network task -> control task
+QueueHandle_t     eventQueue;  // control task -> network task
+
+#define LOCK()   xSemaphoreTake(dataMutex, portMAX_DELAY)
+#define UNLOCK() xSemaphoreGive(dataMutex)
+
+// OLED screen. Only the control task draws on it (so the I2C bus has one user).
+Adafruit_SSD1306 oled(128, 64, &Wire, -1);
+bool          oledOk  = false;   // false if the screen was not found at start-up
+volatile bool serverUp = false;   // set by the network task, shown on the screen
+char          lastEvent[96] = "";  // newest message, protect with LOCK()/UNLOCK()
+
+// only touched by the control task:
+uint32_t waterOffAt = 0, fertOffAt = 0;
+uint32_t lastFertStartMs = 0;   // millis() of the last fertiliser dose (0 = none since start)
+int      soilBadCount = 0, dhtFailCount = 0, noEffectCount = 0;   // fault detection counters
+bool     evalPending = false;                                     // waiting to check that watering worked
+uint32_t evalAt = 0;
+int      soilBefore = 0;
+uint32_t lastFertEpoch = 0;   // when fertiliser was last given (seconds since 1970)
+
+// =====================================================================
+// 7. SMALL HELPERS
+// =====================================================================
+void pushEvent(const char* fmt, ...) {
+  Event e;
+  va_list ap;
+  va_start(ap, fmt);
+  vsnprintf(e.text, sizeof(e.text), fmt, ap);
+  va_end(ap);
+  Serial.println(e.text);
+  LOCK(); strlcpy(lastEvent, e.text, sizeof(lastEvent)); UNLOCK();  // for the OLED screen
+  xQueueSend(eventQueue, &e, 0);  // if the queue is full the message is dropped
+}
+
+bool timeIsSynced() { return time(nullptr) > 1700000000; }
+
+void setRelay(int pin, bool on) { digitalWrite(pin, on ? RELAY_ON : RELAY_OFF); }
+
+void stopWater() {
+  setRelay(PIN_RELAY_WATER, false);
+  LOCK(); tel.waterOn = false; UNLOCK();
+}
+
+void stopFert() {
+  setRelay(PIN_RELAY_FERT, false);
+  LOCK(); tel.fertOn = false; UNLOCK();
+}
+
+// Only one pump runs at a time (keeps the power supply happy).
+// A pump refuses to start if its tank is empty. Returns true if the pump started.
+bool startWater(int seconds) {
+  bool ok; LOCK(); ok = tel.waterTankOk; UNLOCK();
+  if (!ok) return false;
+  stopFert();
+  seconds = constrain(seconds, 1, MAX_PUMP_SECONDS);
+  setRelay(PIN_RELAY_WATER, true);
+  waterOffAt = millis() + (uint32_t)seconds * 1000UL;
+  LOCK(); tel.waterOn = true; UNLOCK();
+  return true;
+}
+
+bool startFert(int seconds) {
+  bool ok; LOCK(); ok = tel.fertTankOk; UNLOCK();
+  if (!ok) return false;
+  stopWater();
+  seconds = constrain(seconds, 1, MAX_PUMP_SECONDS);
+  setRelay(PIN_RELAY_FERT, true);
+  lastFertStartMs = millis();
+  fertOffAt = millis() + (uint32_t)seconds * 1000UL;
+  LOCK(); tel.fertOn = true; UNLOCK();
+  return true;
+}
+
+// RGB status LED (common cathode: HIGH = light on). Plain on/off, no PWM.
+void setRGB(bool r, bool g, bool b) {
+  digitalWrite(PIN_RGB_R, r ? HIGH : LOW);
+  digitalWrite(PIN_RGB_G, g ? HIGH : LOW);
+  digitalWrite(PIN_RGB_B, b ? HIGH : LOW);
+}
+
+// ---- safety lockout ----
+const char* faultCode(Fault f) {       // short code sent to the website
+  switch (f) {
+    case F_SOIL_SENSOR: return "soil_sensor";
+    case F_DHT_SENSOR:  return "dht_sensor";
+    case F_NO_EFFECT:   return "no_effect";
+    case F_WATER_LIMIT: return "water_limit";
+    case F_CRASH_LOOP:  return "crash_loop";
+    default:            return "none";
+  }
+}
+const char* faultText(Fault f) {       // for the serial monitor and messages
+  switch (f) {
+    case F_SOIL_SENSOR: return "soil sensor not reading";
+    case F_DHT_SENSOR:  return "DHT22 not reading";
+    case F_NO_EFFECT:   return "watering is not wetting the soil";
+    case F_WATER_LIMIT: return "daily watering limit hit";
+    case F_CRASH_LOOP:  return "ESP32 keeps restarting";
+    default:            return "none";
+  }
+}
+const char* faultOled(Fault f) {       // short, fits the screen
+  switch (f) {
+    case F_SOIL_SENSOR: return "SOIL SENSOR";
+    case F_DHT_SENSOR:  return "DHT22 SENSOR";
+    case F_NO_EFFECT:   return "WATER NO EFFECT";
+    case F_WATER_LIMIT: return "WATER LIMIT";
+    case F_CRASH_LOOP:  return "CRASH LOOP";
+    default:            return "";
+  }
+}
+
+// Stops everything automatic and remembers it in flash, so a power cut does not hide it.
+// Only the FIRST fault is kept. Pumps are switched off; the lid stays where it is.
+void latchFault(Fault f) {
+  bool already;
+  LOCK();
+  already = (tel.fault != F_NONE);
+  if (!already) { tel.fault = f; prefs.putUChar("fault", (uint8_t)f); }
+  UNLOCK();
+  if (already) return;
+  stopWater();
+  stopFert();
+  evalPending = false;
+  pushEvent("ALERT: LOCKED - %s. Auto mode OFF", faultText(f));
+}
+
+void clearFault() {
+  LOCK();
+  tel.fault = F_NONE;
+  prefs.putUChar("fault", 0);
+  prefs.putInt("badBoots", 0);
+  UNLOCK();
+  soilBadCount = dhtFailCount = noEffectCount = 0;
+  evalPending = false;
+}
+
+void recordFertNow() {
+  if (!timeIsSynced()) return;
+  lastFertEpoch = (uint32_t)time(nullptr);
+  LOCK(); prefs.putUInt("lastFert", lastFertEpoch); UNLOCK();
+}
+
+void moveLid(bool open) {
+  // The servo stays attached so it keeps holding the lid in place.
+  lidServo.write(open ? LID_OPEN_ANGLE : LID_CLOSED_ANGLE);
+  LOCK(); tel.lidOpen = open; UNLOCK();
+}
+
+int readAnalogAvg(int pin) {
+  long sum = 0;
+  for (int i = 0; i < 16; i++) { sum += analogRead(pin); delay(2); }
+  return (int)(sum / 16);
+}
+
+int toPercent(int raw, int rawAt0, int rawAt100) {
+  float p = (raw - rawAt0) * 100.0f / (float)(rawAt100 - rawAt0);
+  if (p < 0) p = 0;
+  if (p > 100) p = 100;
+  return (int)roundf(p);
+}
+
+// ---- settings in flash memory (call saveSettings() while holding LOCK) ----
+void loadSettings() {
+  cfg.soilDryPct     = prefs.getInt  ("soilDry",   cfg.soilDryPct);
+  cfg.waterSeconds   = prefs.getInt  ("waterSec",  cfg.waterSeconds);
+  cfg.fertSeconds    = prefs.getInt  ("fertSec",   cfg.fertSeconds);
+  cfg.fertEveryHours = prefs.getInt  ("fertHours", cfg.fertEveryHours);
+  cfg.tempOpenC      = prefs.getFloat("tOpen",     cfg.tempOpenC);
+  cfg.tempCloseC     = prefs.getFloat("tClose",    cfg.tempCloseC);
+  cfg.humOpenPct     = prefs.getFloat("hOpen",     cfg.humOpenPct);
+  cfg.humClosePct    = prefs.getFloat("hClose",    cfg.humClosePct);
+  lastFertEpoch      = prefs.getUInt ("lastFert",  0);
+  settingsRev        = prefs.getUInt ("setRev",    0);
+  SOIL_RAW_DRY       = prefs.getInt  ("calDry",    SOIL_RAW_DRY);
+  SOIL_RAW_WET       = prefs.getInt  ("calWet",    SOIL_RAW_WET);
+  if (SOIL_RAW_DRY - SOIL_RAW_WET < 300) { SOIL_RAW_DRY = 3200; SOIL_RAW_WET = 1400; }  // bad saved values
+  { uint8_t f = prefs.getUChar("fault", 0); tel.fault = (f <= F_CRASH_LOOP) ? (Fault)f : F_NONE; }
+}
+
+void saveSettings() {
+  prefs.putInt  ("soilDry",   cfg.soilDryPct);
+  prefs.putInt  ("waterSec",  cfg.waterSeconds);
+  prefs.putInt  ("fertSec",   cfg.fertSeconds);
+  prefs.putInt  ("fertHours", cfg.fertEveryHours);
+  prefs.putFloat("tOpen",     cfg.tempOpenC);
+  prefs.putFloat("tClose",    cfg.tempCloseC);
+  prefs.putFloat("hOpen",     cfg.humOpenPct);
+  prefs.putFloat("hClose",    cfg.humClosePct);
+  prefs.putUInt ("setRev",    settingsRev);
+}
+
+// =====================================================================
+// 8. SENSORS
+// =====================================================================
+void readSensors() {
+  int soilRaw = readAnalogAvg(PIN_SOIL);
+  int ldrRaw  = readAnalogAvg(PIN_LDR);
+  bool soilOk = (soilRaw > 50 && soilRaw < 4090);  // 0 or 4095 usually means unplugged
+
+  float t = dht.readTemperature();
+  float h = dht.readHumidity();
+  bool dhtOk = !(isnan(t) || isnan(h)) && t > -20 && t < 80 && h >= 0 && h <= 100;  // also reject impossible numbers
+
+  // DS18B20: start a measurement now and collect it on the NEXT round (no waiting).
+  static bool probeBusy = false;
+  float st = NAN;
+  if (probeBusy) {
+    float v = soilProbe.getTempCByIndex(0);
+    if (v > -50.0f && v < 100.0f) st = v;     // -127 = probe missing, 85 = not ready yet
+    if (v == 85.0f) st = NAN;
+  }
+  soilProbe.requestTemperatures();
+  probeBusy = true;
+
+  LOCK();
+  tel.soilRaw  = soilRaw;
+  tel.soilPct  = toPercent(soilRaw, SOIL_RAW_DRY, SOIL_RAW_WET);
+  tel.soilOk   = soilOk;
+  tel.lightPct = toPercent(ldrRaw, LDR_RAW_DARK, LDR_RAW_BRIGHT);
+  if (dhtOk) {
+    tel.tempC = t; tel.hum = h;
+    // VPD (kPa): how "thirsty" the air is. About 0.8 - 1.2 is good for most plants.
+    float svp = 0.6108f * expf(17.27f * t / (t + 237.3f));
+    tel.vpd = svp * (1.0f - h / 100.0f);
+  }
+  tel.soilTempC = st;
+  tel.calDry = SOIL_RAW_DRY;
+  tel.calWet = SOIL_RAW_WET;
+  UNLOCK();
+
+  // Sensor faults: several bad readings in a row (about 10 s) = SAFETY LOCKOUT
+  if (dhtOk) dhtFailCount = 0;
+  else if (++dhtFailCount >= FAULT_SENSOR_READS) latchFault(F_DHT_SENSOR);
+
+  if (soilOk) soilBadCount = 0;
+  else if (++soilBadCount >= FAULT_SENSOR_READS) latchFault(F_SOIL_SENSOR);
+}
+
+// =====================================================================
+// 9. CONTROL TASK  (runs on core 1)
+// =====================================================================
+// ---- OLED screen: redrawn once a second, 3 pages that change every 4 seconds ----
+void drawDisplay() {
+  if (!oledOk) return;
+
+  Telemetry t; Settings s; char ev[96];
+  LOCK(); t = tel; s = cfg; strlcpy(ev, lastEvent, sizeof(ev)); UNLOCK();
+
+  int page = (millis() / 4000) % 3;
+  bool showFault = (t.fault != F_NONE) && ((millis() / 3000) % 2 == 0);   // fault screen every other 3 s
+  char line[32];
+  oled.clearDisplay();
+  oled.setTextColor(SSD1306_WHITE);
+
+  // top row (all pages): mode + connection status
+  oled.setTextSize(1);
+  oled.setCursor(0, 0);
+  snprintf(line, sizeof(line), "%s WiFi:%s Srv:%s", t.fault != F_NONE ? "LOCK" : (s.autoMode ? "AUTO" : "MAN"),
+           WiFi.status() == WL_CONNECTED ? "OK" : "--", serverUp ? "OK" : "--");
+  oled.print(line);
+
+  if (showFault) {
+    oled.setTextSize(2);
+    oled.setCursor(0, 11);
+    oled.print("LOCKED!");
+    oled.setTextSize(1);
+    oled.setCursor(0, 30);
+    oled.print(faultOled(t.fault));
+    oled.setCursor(0, 40);
+    oled.print("Hold RESET 2s: retry");
+  } else if (page == 0) {
+    // page 1: air temperature + humidity (big), soil, light, lid, pump
+    oled.setTextSize(2);
+    oled.setCursor(0, 11);
+    if (isnan(t.tempC) || isnan(t.hum)) snprintf(line, sizeof(line), "--.-C --%%");
+    else snprintf(line, sizeof(line), "%.1fC %.0f%%", t.tempC, t.hum);
+    oled.print(line);
+
+    oled.setTextSize(1);
+    oled.setCursor(0, 31);
+    if (t.soilOk) snprintf(line, sizeof(line), "Soil:%d%% Light:%d%%", t.soilPct, t.lightPct);
+    else          snprintf(line, sizeof(line), "Soil:ERR Light:%d%%", t.lightPct);
+    oled.print(line);
+
+    oled.setCursor(0, 41);
+    snprintf(line, sizeof(line), "Lid:%s Pump:%s", t.lidOpen ? "OPEN" : "shut",
+             t.waterOn ? "WATER" : (t.fertOn ? "FERT" : "idle"));
+    oled.print(line);
+  } else if (page == 1) {
+    // page 2: soil temperature, VPD, tanks
+    oled.setTextSize(1);
+    oled.setCursor(0, 12);
+    if (isnan(t.soilTempC)) snprintf(line, sizeof(line), "Soil temp: --");
+    else                    snprintf(line, sizeof(line), "Soil temp: %.1fC", t.soilTempC);
+    oled.print(line);
+    oled.setCursor(0, 22);
+    if (isnan(t.vpd)) snprintf(line, sizeof(line), "VPD: --");
+    else              snprintf(line, sizeof(line), "VPD: %.2f kPa", t.vpd);
+    oled.print(line);
+    oled.setCursor(0, 32);
+    snprintf(line, sizeof(line), "Water tank: %s", t.waterTankOk ? "OK" : "EMPTY!");
+    oled.print(line);
+    oled.setCursor(0, 42);
+    snprintf(line, sizeof(line), "Fert tank:  %s", t.fertTankOk ? "OK" : "EMPTY!");
+    oled.print(line);
+  } else {
+    // page 3: system information
+    oled.setTextSize(1);
+    oled.setCursor(0, 12);
+    snprintf(line, sizeof(line), "Soil raw: %d", t.soilRaw);
+    oled.print(line);
+    oled.setCursor(0, 22);
+    snprintf(line, sizeof(line), "Dry:%d Wet:%d", t.calDry, t.calWet);
+    oled.print(line);
+    oled.setCursor(0, 32);
+    snprintf(line, sizeof(line), "Uptime: %lu min", (unsigned long)(millis() / 60000UL));
+    oled.print(line);
+    oled.setCursor(0, 42);
+    snprintf(line, sizeof(line), "Firmware %s", FW_VERSION);
+    oled.print(line);
+  }
+
+  // bottom row (all pages): newest message (cut to fit the screen width)
+  oled.drawFastHLine(0, 51, 128, SSD1306_WHITE);
+  ev[21] = 0;
+  oled.setCursor(0, 55);
+  oled.print(ev);
+
+  oled.display();
+}
+
+void handleCommand(const Command& c) {
+  switch (c.type) {
+    case CMD_WATER:
+      if (startWater(c.value)) pushEvent("Manual watering for %d s", constrain(c.value, 1, MAX_PUMP_SECONDS));
+      else                     pushEvent("ALERT: water tank is EMPTY - pump not started");
+      break;
+    case CMD_FERT:
+      // Manual doses (even repeated button presses) cannot over-feed the plant
+      if (lastFertStartMs != 0 && millis() - lastFertStartMs < MIN_FERT_GAP_MS) {
+        pushEvent("Fertiliser pump resting (10 min between doses)");
+        break;
+      }
+      if (startFert(c.value)) {
+        recordFertNow();
+        pushEvent("Manual fertiliser for %d s", constrain(c.value, 1, MAX_PUMP_SECONDS));
+      } else {
+        pushEvent("ALERT: fertiliser tank is EMPTY - pump not started");
+      }
+      break;
+    case CMD_LID:
+      // Moving the lid by hand switches to manual mode so auto mode does not fight it.
+      LOCK(); cfg.autoMode = false; UNLOCK();
+      moveLid(c.value == 1);
+      pushEvent("Lid %s by hand (manual mode)", c.value == 1 ? "opened" : "closed");
+      break;
+    case CMD_MODE:
+      LOCK(); cfg.autoMode = (c.value == 1); UNLOCK();
+      pushEvent("Mode set to %s", c.value == 1 ? "AUTO" : "MANUAL");
+      break;
+    case CMD_STOP:
+      stopWater();
+      stopFert();
+      pushEvent("All pumps stopped");
+      break;
+    case CMD_CLEAR_FAULT: {
+      Fault f; LOCK(); f = tel.fault; UNLOCK();
+      if (f == F_NONE) { pushEvent("No fault to clear"); break; }
+      clearFault();
+      pushEvent("Fault cleared - automatic mode restarts");
+      break;
+    }
+    case CMD_CAL_DRY:
+    case CMD_CAL_WET: {
+      // Saves the soil sensor's CURRENT reading as the "dry" (in air) or "wet" (in water) point.
+      int raw; bool ok;
+      LOCK(); raw = tel.soilRaw; ok = tel.soilOk; UNLOCK();
+      if (!ok) { pushEvent("Calibration refused: soil sensor not reading"); break; }
+      int newDry = (c.type == CMD_CAL_DRY) ? raw : SOIL_RAW_DRY;
+      int newWet = (c.type == CMD_CAL_WET) ? raw : SOIL_RAW_WET;
+      if (newDry - newWet < 300) {
+        pushEvent("Calibration refused: dry must read 300+ above wet");
+        break;
+      }
+      SOIL_RAW_DRY = newDry; SOIL_RAW_WET = newWet;
+      LOCK();
+      prefs.putInt("calDry", SOIL_RAW_DRY);
+      prefs.putInt("calWet", SOIL_RAW_WET);
+      tel.calDry = SOIL_RAW_DRY; tel.calWet = SOIL_RAW_WET;
+      tel.soilPct = toPercent(tel.soilRaw, SOIL_RAW_DRY, SOIL_RAW_WET);
+      UNLOCK();
+      pushEvent("Soil %s point saved (raw %d)", c.type == CMD_CAL_DRY ? "DRY" : "WET", raw);
+      break;
+    }
+  }
+}
+
+// Reads the two float switches (every 250 ms). A change counts only after 4 equal
+// readings in a row (1 second), so water sloshing does not cause false alarms.
+void checkTanks() {
+  static int wCnt = 0, fCnt = 0;
+  bool wNow = (digitalRead(PIN_WATER_FLOAT) == FLOAT_HAS_WATER);
+  bool fNow = (digitalRead(PIN_FERT_FLOAT)  == FLOAT_HAS_WATER);
+  bool wOld, fOld, wRun, fRun;
+  LOCK(); wOld = tel.waterTankOk; fOld = tel.fertTankOk; wRun = tel.waterOn; fRun = tel.fertOn; UNLOCK();
+
+  wCnt = (wNow != wOld) ? wCnt + 1 : 0;
+  if (wCnt >= 4) {
+    wCnt = 0;
+    LOCK(); tel.waterTankOk = wNow; UNLOCK();
+    if (wNow) pushEvent("Water tank refilled");
+    else {
+      if (wRun) stopWater();
+      evalPending = false;   // an empty tank is not a 'watering has no effect' fault
+      pushEvent(wRun ? "ALERT: water tank EMPTY - pump stopped" : "ALERT: water tank is EMPTY - refill it");
+    }
+  }
+  fCnt = (fNow != fOld) ? fCnt + 1 : 0;
+  if (fCnt >= 4) {
+    fCnt = 0;
+    LOCK(); tel.fertTankOk = fNow; UNLOCK();
+    if (fNow) pushEvent("Fertiliser tank refilled");
+    else {
+      if (fRun) stopFert();
+      pushEvent(fRun ? "ALERT: fertiliser tank EMPTY - pump stopped" : "ALERT: fertiliser tank is EMPTY - refill it");
+    }
+  }
+}
+
+// RGB light: blue = pump running, red blinking = problem, yellow = no website, green = fine.
+void updateStatusLed(uint32_t now) {
+  Telemetry t;
+  LOCK(); t = tel; UNLOCK();
+  bool problem = !t.waterTankOk || !t.fertTankOk || !t.soilOk || isnan(t.tempC);
+  if (t.fault != F_NONE)                           setRGB((now / 150) % 2 == 0, false, false);   // fast red = LOCKOUT
+  else if (t.waterOn || t.fertOn)                  setRGB(false, false, true);
+  else if (problem)                                setRGB((now / 500) % 2 == 0, false, false);
+  else if (WiFi.status() != WL_CONNECTED || !serverUp) setRGB(true, true, false);
+  else                                             setRGB(false, true, false);
+}
+
+// Buzzer (a short beep every 5 s while locked) and the RESET button (hold 2 s).
+void failsafeIO(uint32_t now) {
+  static uint32_t pressedAt = 0;
+  static bool     held = false;
+  Fault f;
+  LOCK(); f = tel.fault; UNLOCK();
+
+  digitalWrite(PIN_BUZZER, (f != F_NONE && (now % 5000) < 200) ? HIGH : LOW);
+
+  if (digitalRead(PIN_RESET_BTN) == LOW) {
+    if (pressedAt == 0) pressedAt = now;
+    if (!held && now - pressedAt >= BTN_HOLD_MS) {
+      held = true;
+      if (f != F_NONE) { clearFault(); pushEvent("Fault cleared with the RESET button"); }
+      else             { pushEvent("RESET button pressed (no fault)"); }
+    }
+  } else {
+    pressedAt = 0;
+    held = false;
+  }
+}
+
+void controlTask(void*) {
+  uint32_t lastSense = 0, lastWaterStart = 0, lastDraw = 0, lastFloat = 0, lastLidMove = 0, dayStart = millis();
+  bool everWatered = false, bootStable = false;
+  int  waterRuns = 0;
+
+  for (;;) {
+    uint32_t now = millis();
+
+    // 1) commands from the website
+    Command c;
+    while (xQueueReceive(cmdQueue, &c, 0) == pdTRUE) handleCommand(c);
+
+    // 2) switch pumps off when their time is up
+    if (tel.waterOn && (int32_t)(now - waterOffAt) >= 0) stopWater();  // only this task writes these flags
+    if (tel.fertOn  && (int32_t)(now - fertOffAt)  >= 0) stopFert();
+
+    // 2a) tank float switches + status light
+    if (now - lastFloat >= 250) { lastFloat = now; checkTanks(); }
+    updateStatusLed(now);
+    failsafeIO(now);
+    if (!bootStable && now > 600000UL) {            // 10 minutes without crashing = healthy start
+      bootStable = true;
+      LOCK(); prefs.putInt("badBoots", 0); UNLOCK();
+    }
+
+    // 2b) refresh the OLED screen once a second
+    if (now - lastDraw >= 1000) { lastDraw = now; drawDisplay(); }
+
+    // 3) every 2 seconds: read sensors and (in auto mode) decide
+    if (now - lastSense >= 2000) {
+      lastSense = now;
+      readSensors();
+
+      Telemetry t; Settings s;
+      LOCK(); t = tel; s = cfg; UNLOCK();
+
+      Serial.printf("T=%.1fC H=%.1f%% VPD=%.2f soil=%d%% (raw %d) soilT=%.1fC light=%d%% lid=%s mode=%s tanks W:%s F:%s fault=%s\n",
+                    t.tempC, t.hum, t.vpd, t.soilPct, t.soilRaw, t.soilTempC, t.lightPct,
+                    t.lidOpen ? "open" : "closed", s.autoMode ? "auto" : "manual",
+                    t.waterTankOk ? "ok" : "EMPTY", t.fertTankOk ? "ok" : "EMPTY", faultCode(t.fault));
+
+      if (now - dayStart >= 86400000UL) { dayStart = now; waterRuns = 0; }
+
+      // Check that the last automatic watering really made the soil wetter.
+      if (evalPending && (int32_t)(now - evalAt) >= 0) {
+        evalPending = false;
+        if (t.soilOk && t.fault == F_NONE) {
+          if (t.soilPct - soilBefore < WATER_MIN_RISE_PCT) {
+            if (++noEffectCount >= WATER_NO_EFFECT_LIMIT) { latchFault(F_NO_EFFECT); t.fault = F_NO_EFFECT; }
+            else pushEvent("Warning: soil not wetter after watering (%d of %d)", noEffectCount, WATER_NO_EFFECT_LIMIT);
+          } else {
+            noEffectCount = 0;
+          }
+        }
+      }
+
+      // SAFETY LOCKOUT stops everything below (lid, water, fertiliser). Manual buttons still work.
+      if (s.autoMode && t.fault == F_NONE) {
+        // ---- lid (with a gap between open and close so it does not flutter) ----
+        bool lidMayMove = (lastLidMove == 0) || (now - lastLidMove >= LID_MIN_DWELL_MS);   // no fluttering
+        if (lidMayMove && !isnan(t.tempC) && !isnan(t.hum)) {
+          if (!t.lidOpen && (t.tempC > s.tempOpenC || t.hum > s.humOpenPct)) {
+            moveLid(true);
+            lastLidMove = now;
+            pushEvent("Lid opened (%.1fC, %.0f%% humidity)", t.tempC, t.hum);
+          } else if (t.lidOpen && t.tempC < s.tempCloseC && t.hum < s.humClosePct) {
+            moveLid(false);
+            lastLidMove = now;
+            pushEvent("Lid closed (%.1fC, %.0f%% humidity)", t.tempC, t.hum);
+          }
+        }
+
+        // ---- water, then fertiliser (never both at once) ----
+        bool pumpStarted = false;
+        if (t.soilOk && t.waterTankOk && !t.waterOn && !t.fertOn) {
+          bool gapOk = !everWatered || (now - lastWaterStart >= MIN_WATER_GAP_MS);
+          if (t.soilPct < s.soilDryPct && gapOk) {
+            if (waterRuns < MAX_WATER_RUNS_PER_DAY) {
+              if (startWater(s.waterSeconds)) {
+                lastWaterStart = now; everWatered = true; waterRuns++; pumpStarted = true;
+                pushEvent("Watering %d s (soil %d%%)", s.waterSeconds, t.soilPct);
+                evalPending = true;                      // check in a couple of minutes that it worked
+                soilBefore  = t.soilPct;
+                evalAt      = now + (uint32_t)s.waterSeconds * 1000UL + WATER_CHECK_DELAY_MS;
+              }
+            } else {
+              latchFault(F_WATER_LIMIT);                 // dry again and again: something is wrong
+            }
+          }
+        }
+
+        if (!pumpStarted && timeIsSynced()) {
+          uint32_t nowT = (uint32_t)time(nullptr);
+          if (lastFertEpoch == 0) {
+            recordFertNow();   // first time online: start the fertiliser timer
+            pushEvent("Fertiliser timer started");
+          } else if (t.soilOk && t.fertTankOk && !t.waterOn && !t.fertOn && t.soilPct >= 40 &&
+                     (nowT - lastFertEpoch) >= (uint32_t)s.fertEveryHours * 3600UL) {
+            if (startFert(s.fertSeconds)) {
+              recordFertNow();
+              pushEvent("Fertiliser given for %d s", s.fertSeconds);
+            }
+          }
+        }
+      }
+    }
+
+    vTaskDelay(pdMS_TO_TICKS(50));
+  }
+}
+
+// =====================================================================
+// 10. WI-FI + WEBSITE SYNC (runs on core 0)
+// =====================================================================
+int64_t lastCmdSeq = 0;                         // newest command number we have handled
+char    pendingEv[MAX_EVENTS_PER_SYNC][96];     // messages waiting to be delivered
+int     pendingCount = 0;
+
+// Apply new settings sent by the website. Every value is limited to a safe range.
+void applySettings(JsonVariantConst d, uint32_t newRev) {
+  LOCK();
+  if (d["soilDryPct"].is<int>())     cfg.soilDryPct     = constrain(d["soilDryPct"].as<int>(), 5, 90);
+  if (d["waterSeconds"].is<int>())   cfg.waterSeconds   = constrain(d["waterSeconds"].as<int>(), 1, MAX_PUMP_SECONDS);
+  if (d["fertSeconds"].is<int>())    cfg.fertSeconds    = constrain(d["fertSeconds"].as<int>(), 1, MAX_PUMP_SECONDS);
+  if (d["fertEveryHours"].is<int>()) cfg.fertEveryHours = constrain(d["fertEveryHours"].as<int>(), 24, 24 * 60);
+  if (d["tempOpenC"].is<float>())    cfg.tempOpenC      = constrain(d["tempOpenC"].as<float>(), 15.0f, 45.0f);
+  if (d["tempCloseC"].is<float>())   cfg.tempCloseC     = constrain(d["tempCloseC"].as<float>(), 10.0f, 44.0f);
+  if (d["humOpenPct"].is<float>())   cfg.humOpenPct     = constrain(d["humOpenPct"].as<float>(), 30.0f, 100.0f);
+  if (d["humClosePct"].is<float>())  cfg.humClosePct    = constrain(d["humClosePct"].as<float>(), 20.0f, 99.0f);
+  // keep a gap so the lid does not open and close repeatedly
+  if (cfg.tempCloseC >= cfg.tempOpenC) cfg.tempCloseC = cfg.tempOpenC - 1;
+  if (cfg.humClosePct >= cfg.humOpenPct) cfg.humClosePct = cfg.humOpenPct - 5;
+  settingsRev = newRev;
+  saveSettings();
+  UNLOCK();
+  pushEvent("Settings updated from the website (v%lu)", (unsigned long)newRev);
+}
+
+// Turn one command from the website into a Command for the control task.
+// Returns false if the command is not understood.
+bool parseCommand(JsonVariantConst c, Command& out) {
+  const char* cmd = c["cmd"] | "";
+  if (!strcmp(cmd, "water")) { out = { CMD_WATER, c["seconds"] | 5 }; return true; }
+  if (!strcmp(cmd, "fert"))  { out = { CMD_FERT,  c["seconds"] | 2 }; return true; }
+  if (!strcmp(cmd, "stop"))  { out = { CMD_STOP, 0 };                 return true; }
+  if (!strcmp(cmd, "lid")) {
+    const char* st = c["state"] | "";
+    if (!strcmp(st, "open"))  { out = { CMD_LID, 1 }; return true; }
+    if (!strcmp(st, "close")) { out = { CMD_LID, 0 }; return true; }
+  }
+  if (!strcmp(cmd, "calibrate")) {
+    const char* tg = c["target"] | "";
+    if (!strcmp(tg, "soilDry")) { out = { CMD_CAL_DRY, 0 }; return true; }
+    if (!strcmp(tg, "soilWet")) { out = { CMD_CAL_WET, 0 }; return true; }
+  }
+  if (!strcmp(cmd, "clearFault")) { out = { CMD_CLEAR_FAULT, 0 }; return true; }
+  if (!strcmp(cmd, "mode")) {
+    const char* v = c["value"] | "";
+    if (!strcmp(v, "auto"))   { out = { CMD_MODE, 1 }; return true; }
+    if (!strcmp(v, "manual")) { out = { CMD_MODE, 0 }; return true; }
+  }
+  return false;
+}
+
+// One round trip: send our readings, get back commands and settings.
+bool syncWithServer() {
+  // collect waiting messages (they stay in pendingEv until a sync really succeeds)
+  Event e;
+  while (pendingCount < MAX_EVENTS_PER_SYNC && xQueueReceive(eventQueue, &e, 0) == pdTRUE) {
+    strlcpy(pendingEv[pendingCount++], e.text, sizeof(pendingEv[0]));
+  }
+
+  Telemetry t; Settings s; uint32_t rev;
+  LOCK(); t = tel; s = cfg; rev = settingsRev; UNLOCK();
+
+  JsonDocument doc;
+  doc["id"]     = deviceId;
+  doc["fw"]     = FW_VERSION;
+  doc["ip"]     = WiFi.localIP().toString();
+  doc["rssi"]   = WiFi.RSSI();
+  doc["uptime"] = (uint32_t)(millis() / 1000);
+  if (isnan(t.tempC) || isnan(t.hum)) { doc["temp"] = nullptr; doc["hum"] = nullptr; }  // sensor fault
+  else { doc["temp"] = roundf(t.tempC * 10) / 10; doc["hum"] = roundf(t.hum * 10) / 10; }
+  doc["soil"]    = t.soilPct;
+  doc["soilRaw"] = t.soilRaw;
+  doc["soilOk"]  = t.soilOk;
+  doc["light"]   = t.lightPct;
+  if (isnan(t.soilTempC)) doc["soilTemp"] = nullptr;           // probe missing
+  else                    doc["soilTemp"] = roundf(t.soilTempC * 10) / 10;
+  if (isnan(t.vpd))       doc["vpd"] = nullptr;
+  else                    doc["vpd"] = roundf(t.vpd * 100) / 100;
+  doc["waterTank"] = t.waterTankOk;   // true = water present
+  doc["fertTank"]  = t.fertTankOk;    // true = fertiliser present
+  doc["calDry"]    = t.calDry;
+  doc["calWet"]    = t.calWet;
+  doc["fault"]     = faultCode(t.fault);   // "none" or the reason for the SAFETY LOCKOUT
+  doc["lid"]     = t.lidOpen ? "open" : "closed";
+  doc["water"]   = t.waterOn;
+  doc["fert"]    = t.fertOn;
+  doc["mode"]    = s.autoMode ? "auto" : "manual";
+  doc["cmdAck"]  = lastCmdSeq;
+  doc["settingsRev"] = rev;
+  JsonObject st = doc["settings"].to<JsonObject>();
+  st["soilDryPct"]     = s.soilDryPct;
+  st["waterSeconds"]   = s.waterSeconds;
+  st["fertSeconds"]    = s.fertSeconds;
+  st["fertEveryHours"] = s.fertEveryHours;
+  st["tempOpenC"]      = s.tempOpenC;
+  st["tempCloseC"]     = s.tempCloseC;
+  st["humOpenPct"]     = s.humOpenPct;
+  st["humClosePct"]    = s.humClosePct;
+  JsonArray evs = doc["events"].to<JsonArray>();
+  for (int i = 0; i < pendingCount; i++) evs.add(pendingEv[i]);
+
+  String body;
+  serializeJson(doc, body);
+
+  String url = String(SERVER_URL);
+  if (url.endsWith("/")) url.remove(url.length() - 1);
+  url += "/api/device/sync";
+
+  HTTPClient http;
+  http.setReuse(true);                    // keep the secure connection open between syncs
+  http.setConnectTimeout(SYNC_TIMEOUT_MS);
+  http.setTimeout(SYNC_TIMEOUT_MS);
+  if (!http.begin(net, url)) { Serial.println("Sync: bad SERVER_URL"); return false; }
+  http.addHeader("Content-Type", "application/json");
+  http.addHeader("X-Device-Key", DEVICE_KEY);
+
+  int code = http.POST(body);
+  if (code == 401) {
+    Serial.println("Sync: the website refused the DEVICE_KEY. Generate a new key and paste it in.");
+  } else if (code != 200) {
+    Serial.printf("Sync failed, HTTP code %d\n", code);
+  }
+  if (code != 200) { http.end(); return false; }
+
+  String resp = http.getString();
+  http.end();
+
+  JsonDocument r;
+  if (deserializeJson(r, resp)) { Serial.println("Sync: reply was not valid JSON"); return false; }
+  if (!(r["ok"] | false)) return false;
+
+  pendingCount = 0;   // the server has our messages now
+
+  // 1) new commands (each has a number, so none is ever run twice)
+  JsonArrayConst cmds = r["commands"].as<JsonArrayConst>();
+  for (JsonVariantConst c : cmds) {
+    int64_t seq = c["seq"].as<int64_t>();
+    if (seq <= lastCmdSeq) continue;
+    uint32_t ageMs = c["ageMs"] | 0;
+    if (ageMs <= 30000) {                        // too old = ignore (it is not safe to run late)
+      Command cmd;
+      if (parseCommand(c, cmd)) {
+        if (xQueueSend(cmdQueue, &cmd, 0) != pdTRUE) break;   // queue full: try again next time
+      }
+    }
+    lastCmdSeq = seq;
+  }
+
+  // 2) new settings (only sent when the website has a newer version than ours)
+  if (r["settings"].is<JsonObject>() && r["settingsRev"].is<uint32_t>()) {
+    uint32_t newRev = r["settingsRev"].as<uint32_t>();
+    if (newRev != rev) applySettings(r["settings"], newRev);
+  }
+  return true;
+}
+
+void networkTask(void*) {
+  // setInsecure() skips checking the server certificate. It is fine for a school/hobby
+  // project (the DEVICE_KEY still travels inside an encrypted connection); for a real
+  // product load Google's root certificate with net.setCACert(...) instead.
+  net.setInsecure();
+
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(WIFI_SSID, WIFI_PASS);
+  uint32_t wifiStarted = millis(), lastSync = 0, waitMs = 0;
+  bool ntpStarted = false;
+
+  for (;;) {
+    if (WiFi.status() != WL_CONNECTED) {
+      serverUp = false;
+      if (millis() - wifiStarted > 20000) {       // retry every 20 s
+        Serial.println("Wi-Fi retry...");
+        WiFi.disconnect();
+        WiFi.begin(WIFI_SSID, WIFI_PASS);
+        wifiStarted = millis();
+      }
+    } else {
+      if (!ntpStarted) {
+        configTime(19800, 0, "pool.ntp.org", "time.google.com");  // 19800 s = India (UTC+5:30)
+        ntpStarted = true;
+        Serial.print("Wi-Fi connected, IP: ");
+        Serial.println(WiFi.localIP());
+      }
+
+      if (millis() - lastSync >= waitMs) {
+        lastSync = millis();
+        bool ok = syncWithServer();
+        if (ok && !serverUp) Serial.println("Website connected");
+        serverUp = ok;
+        waitMs = ok ? SYNC_INTERVAL_MS : SYNC_BACKOFF_MS;
+        if (!ok) net.stop();                      // start a fresh connection next time
+      }
+    }
+    vTaskDelay(pdMS_TO_TICKS(50));
+  }
+}
+
+// =====================================================================
+// 11. SETUP + LOOP
+// =====================================================================
+void setup() {
+  // Make sure both pumps are OFF before anything else.
+  digitalWrite(PIN_RELAY_WATER, RELAY_OFF);
+  digitalWrite(PIN_RELAY_FERT,  RELAY_OFF);
+  pinMode(PIN_RELAY_WATER, OUTPUT);
+  pinMode(PIN_RELAY_FERT,  OUTPUT);
+  pinMode(PIN_RGB_R, OUTPUT); pinMode(PIN_RGB_G, OUTPUT); pinMode(PIN_RGB_B, OUTPUT);
+  setRGB(false, false, true);                    // blue while starting
+  pinMode(PIN_BUZZER, OUTPUT);
+  digitalWrite(PIN_BUZZER, LOW);
+  pinMode(PIN_RESET_BTN, INPUT_PULLUP);
+  pinMode(PIN_WATER_FLOAT, INPUT_PULLUP);
+  pinMode(PIN_FERT_FLOAT,  INPUT_PULLUP);
+
+  Serial.begin(115200);
+  snprintf(deviceId, sizeof(deviceId), "ESP32-GG-%08X", (uint32_t)ESP.getEfuseMac());
+  delay(300);
+  Serial.println("\nGreen Gardener v3.2 starting...");
+
+  analogReadResolution(12);
+  analogSetPinAttenuation(PIN_SOIL, ADC_11db);
+  analogSetPinAttenuation(PIN_LDR,  ADC_11db);
+  dht.begin();
+  soilProbe.begin();
+  soilProbe.setWaitForConversion(false);   // never block the control task
+
+  // OLED screen (the sketch still runs fine if the screen is missing)
+  Wire.begin(PIN_SDA, PIN_SCL);
+  Wire.setClock(400000);
+  oledOk = oled.begin(SSD1306_SWITCHCAPVCC, OLED_ADDR);
+  if (oledOk) {
+    oled.clearDisplay();
+    oled.setTextColor(SSD1306_WHITE);
+    oled.setTextSize(1);
+    oled.setCursor(0, 20); oled.print("Green Gardener v3.2");
+    oled.setCursor(0, 34); oled.print("Starting...");
+    oled.display();
+  } else {
+    Serial.println("OLED not found (check wiring, or try address 0x3D)");
+  }
+
+  dataMutex  = xSemaphoreCreateMutex();
+  cmdQueue   = xQueueCreate(8,  sizeof(Command));
+  eventQueue = xQueueCreate(10, sizeof(Event));
+
+  prefs.begin("gg", false);
+  loadSettings();
+
+  // first tank reading (so the pumps know at once); an unplugged float counts as empty
+  tel.waterTankOk = (digitalRead(PIN_WATER_FLOAT) == FLOAT_HAS_WATER);
+  tel.fertTankOk  = (digitalRead(PIN_FERT_FLOAT)  == FLOAT_HAS_WATER);
+  tel.calDry = SOIL_RAW_DRY; tel.calWet = SOIL_RAW_WET;
+
+  // Crash-loop guard: several crashes / power dips in a row = SAFETY LOCKOUT.
+  // A lockout from before the restart is still active, so a power cut never hides a fault.
+  {
+    bool wasLocked = (tel.fault != F_NONE);
+    esp_reset_reason_t rr = esp_reset_reason();
+    bool bad = (rr == ESP_RST_BROWNOUT || rr == ESP_RST_PANIC || rr == ESP_RST_INT_WDT ||
+                rr == ESP_RST_TASK_WDT || rr == ESP_RST_WDT);
+    int bb = bad ? prefs.getInt("badBoots", 0) + 1 : 0;
+    prefs.putInt("badBoots", bb);
+    if (bad) Serial.printf("Restarted after a crash or power dip (%d in a row)\n", bb);
+    if (bb >= CRASH_LIMIT && !wasLocked) latchFault(F_CRASH_LOOP);
+    if (wasLocked) pushEvent("ALERT: LOCKED since before restart - %s", faultText(tel.fault));
+  }
+
+  ESP32PWM::allocateTimer(0);
+  lidServo.setPeriodHertz(50);
+  lidServo.attach(PIN_SERVO, 500, 2400);
+  moveLid(false);   // start with the lid closed
+
+  xTaskCreatePinnedToCore(controlTask, "control", 8192,  NULL, 2, NULL, 1);  // core 1
+  xTaskCreatePinnedToCore(networkTask, "network", 12288, NULL, 1, NULL, 0);  // core 0
+}
+
+void loop() {
+  // Everything happens in the two tasks above.
+  vTaskDelay(pdMS_TO_TICKS(1000));
+}
+```
+
+## 9. Server, device API and data
+
+### 9.1 Overview
+- One Express server (`server.ts`) serves the built React app **and** the JSON API below. Everything not listed is a 404. Use `app.set("trust proxy", 1)`.
+- **ESP32 to server:** `POST /api/device/sync` every 3 seconds, with the secret header `X-Device-Key`. **Browser to server:** the `/api/...` routes, with the person's Firebase ID token.
+- The device counts as **Online** if the server received a valid sync in the last **15 seconds**.
+- Assume a **single server instance**: the live state is kept in memory and saved to Firestore as described in 9.5. If the platform lets you limit the number of instances, set the maximum to 1.
+
+### 9.2 Endpoints
+
+| Method and path | Who may call it | What it does |
+|-----------------|----------------|--------------|
+| `GET /api/health` | anyone, no login | Returns only `{"ok":true,"time":<unix seconds>}` |
+| `POST /api/device/sync` | the ESP32 (header `X-Device-Key`) | See 9.3 |
+| `GET /api/me` | any signed-in person | Role information (section 2b) |
+| `GET /api/state` | any approved member | The current state (9.4) |
+| `POST /api/command` | owner, controller | Queue one command for the ESP32 (9.3) |
+| `POST /api/settings` | owner, controller | Change settings (9.3) |
+| `GET /api/history?range=1h`, `24h` or `7d` | any approved member | Points for the charts (9.5) |
+| `GET`, `POST`, `DELETE /api/members` | owner | List, add or change, remove people |
+| `GET /api/device` | owner | `{"hasKey":true,"createdAt":<unix seconds>}` |
+| `POST /api/device/key` | owner | Create or replace the device key; returns `{"key":"..."}` **once** |
+| `GET /api/notify` | owner | `{"telegram":true}` if both Telegram secrets exist, else `false` (never returns the secrets) |
+| `POST /api/notify/test` | owner | Sends the test message "Green Gardener test message" to Telegram; **503** `{"error":"not_configured"}` if the secrets are missing |
+| `POST /api/ai/chat` | any approved member | Amy's chat (section 3) |
+| `POST /api/ai/analyze-plant` | any approved member | Leaf photo check (section 6) |
+
+Every route except `/api/health` and `/api/device/sync` needs `Authorization: Bearer <Firebase ID token>`. The server verifies the token (`verifyIdToken`, `email_verified` must be true), finds the person's role (the owner by `OWNER_EMAIL`, others in the `members` collection) and answers **401** for a missing or invalid token and **403** for an unapproved person or a role that is too low.
+
+### 9.3 The device sync protocol (the ESP32 firmware already does this exactly)
+
+**Request from the ESP32** (every 3 s, `Content-Type: application/json`, header `X-Device-Key: <key>`):
+```json
+{"id":"ESP32-GG-1A2B3C4D","fw":"3.2.1","ip":"192.168.1.142","rssi":-58,"uptime":3600,
+ "temp":27.4,"hum":68.2,"soil":41,"soilRaw":2450,"soilOk":true,"light":72,
+ "soilTemp":22.5,"vpd":1.05,"waterTank":true,"fertTank":true,"calDry":3200,"calWet":1400,"fault":"none",
+ "lid":"closed","water":false,"fert":false,"mode":"auto",
+ "cmdAck":1790000012345,"settingsRev":5,
+ "settings":{"soilDryPct":35,"waterSeconds":5,"fertSeconds":2,"fertEveryHours":168,
+             "tempOpenC":30,"tempCloseC":27,"humOpenPct":80,"humClosePct":70},
+ "events":["Watering 5 s (soil 28%)"]}
+```
+`temp` and `hum` are `null` if the DHT22 failed. `soil` and `light` are percentages. `soilOk` is false if the soil sensor looks unplugged. `lid` is `"open"` or `"closed"`, `mode` is `"auto"` or `"manual"`, `uptime` is seconds since the ESP32 started. `cmdAck` is the number (`seq`) of the newest command the ESP32 has handled (0 after a restart). `soilTemp` (°C) is `null` if the optional DS18B20 probe is missing; `vpd` (kPa) is `null` if `temp` or `hum` is null; `waterTank` and `fertTank` are `true` when there is liquid in that tank and `false` when it is empty; `calDry` and `calWet` are the soil sensor's saved calibration points (raw readings). `fault` is `"none"` when all is well; otherwise it is the reason for the **safety lockout** (`soil_sensor`, `dht_sensor`, `no_effect`, `water_limit` or `crash_loop`, section 2c) and the ESP32 does nothing automatic until a person clears it.
+
+**Reply from the server:**
+```json
+{"ok":true,"serverTime":1790000000,
+ "commands":[{"seq":1790000012346,"ageMs":850,"cmd":"water","seconds":5}],
+ "settings":{"soilDryPct":40,"waterSeconds":5,"fertSeconds":2,"fertEveryHours":168,
+             "tempOpenC":30,"tempCloseC":27,"humOpenPct":80,"humClosePct":70},
+ "settingsRev":6}
+```
+`settings` and `settingsRev` are included **only when the server's settings are newer than the ESP32's**.
+
+**What the server must do on every sync, in this order:**
+1. **Check the key.** Hash the `X-Device-Key` header with SHA-256 and compare with the stored hash using `crypto.timingSafeEqual`. A missing or wrong key, or no key created yet, gives **401** `{"ok":false}` with no details.
+2. **Validate the body.** Body at most 8 KB. Numbers must be in sane ranges; `temp`, `hum`, `soilTemp` and `vpd` are numbers or null; `waterTank` and `fertTank` are booleans; `calDry` and `calWet` are integers from 0 to 4095; `fault` is `none` or one of the five codes above; truncate strings (`id` 32 characters, `fw` 16, `ip` 45, each event 120, at most 8 events); ignore unknown fields. Garbage gives **400**.
+3. **Update** the in-memory telemetry and device info and set `lastSeen` to now.
+4. **Commands:** remove queued commands with `seq` <= `cmdAck`. Reply with every remaining queued command, in order, each with `ageMs` (milliseconds since it was queued). Commands older than **30 seconds** are dropped from the queue and never sent (a command must not run late).
+5. **Settings:** let *dev* be the `settingsRev` in the body and *srv* the server's revision. If *srv* > *dev*, reply with the server's `settings` and `settingsRev`. Otherwise **adopt the device's settings**: validate and clamp `body.settings`, store them with revision *dev* (and save to Firestore if they changed).
+6. **Events:** every string in `events` becomes an event `{t: now, level, text}`, where `level` is `"alert"` if the text starts with `ALERT`, else `"info"`.
+7. Apply the server-side alert rules (9.4).
+
+**Commands from the website** (`POST /api/command`, one JSON object per request):
+```json
+{"cmd":"water","seconds":5}
+{"cmd":"fert","seconds":2}
+{"cmd":"lid","state":"open"}      // or "close". The ESP32 also switches to manual mode
+{"cmd":"mode","value":"auto"}     // or "manual"
+{"cmd":"stop"}                    // stops both pumps immediately
+{"cmd":"calibrate","target":"soilDry"}   // or "soilWet": the ESP32 saves its CURRENT soil reading as that point
+{"cmd":"clearFault"}               // restarts automatic mode after a safety lockout (it locks again if the problem is still there)
+```
+- Validate strictly: `seconds` is an integer from 1 to `maxPumpSeconds` (15); `state` is `open` or `close`; `value` is `auto` or `manual`; `target` is `soilDry` or `soilWet`; `clearFault` takes no other fields; anything else gives **400**.
+- If the device is **Offline**, answer **409** `{"error":"device_offline"}` and do **not** queue the command.
+- Give each command a number `seq` = `max(previousSeq + 1, Date.now())` (strictly increasing, in milliseconds). A `stop` command also removes any water or fertiliser command that has not been delivered yet.
+- Reject a second `water` or `fert` command from the same person within 2 seconds (**429**).
+- Add an info event such as "Water 5 s sent by Sidhant".
+
+**Settings from the website** (`POST /api/settings`): a JSON object with any subset of the settings keys. Validate against the ranges below (reject with **400** and a clear message, never silently clamp), check the open/close gaps, merge into the current settings, increase the revision by 1, save to Firestore and return `{"settings":{...},"rev":6}`. The ESP32 receives them on its next sync (within about 3 seconds).
+
+**Allowed ranges for settings** (the ESP32 clamps to these, so the UI must use the same limits):
+
+| Setting | Min | Max | Note |
+|---------|-----|-----|------|
+| soilDryPct | 5 | 90 | water when soil is drier than this % |
+| waterSeconds | 1 | maxPumpSeconds (15) | |
+| fertSeconds | 1 | maxPumpSeconds (15) | |
+| fertEveryHours | 24 | 1440 | show it in the UI as **days** (1 to 60); send days x 24 |
+| tempOpenC | 15 | 45 | |
+| tempCloseC | 10 | 44 | must be at least 1 °C lower than tempOpenC |
+| humOpenPct | 30 | 100 | |
+| humClosePct | 20 | 99 | must be at least 5 points lower than humOpenPct |
+
+
+### 9.4 Current state and alerts
+
+`GET /api/state` returns:
+```json
+{"serverTime":1790000000,
+ "device":{"online":true,"lastSeen":1790000000,"id":"ESP32-GG-1A2B3C4D","ip":"192.168.1.142",
+           "fw":"3.2.1","rssi":-58,"uptime":3600},
+ "telemetry":{"temp":27.4,"hum":68.2,"soil":41,"soilRaw":2450,"soilOk":true,"light":72,
+              "soilTemp":22.5,"vpd":1.05,"waterTank":true,"fertTank":true,"calDry":3200,"calWet":1400,"fault":"none",
+              "lid":"closed","water":false,"fert":false,"mode":"auto"},
+ "settings":{"soilDryPct":35,"waterSeconds":5,"fertSeconds":2,"fertEveryHours":168,
+             "tempOpenC":30,"tempCloseC":27,"humOpenPct":80,"humClosePct":70,
+             "maxPumpSeconds":15,"rev":5},
+ "events":[{"id":"e1","t":1790000000,"level":"info","text":"Watering 5 s (soil 28%)"}],
+ "pending":0}
+```
+The front end polls this every **2 seconds** while the browser tab is visible (pause when hidden) and retries after errors. If the server cannot be reached, show "BUS OFFLINE" and one toast: "Cannot reach the server". These field names (`temp`, `hum`, `soil`, `light`, `lid`, `water`, `fert`, `mode`, `rssi`, `uptime`, `fw`, `ip`, `id`) are the ones used everywhere else in this document.
+
+**Alerts are created on the server** (so they are the same for everyone and never duplicated) as events with `level: "alert"`: soil below the dry setting, temperature above 35 °C, humidity above 90 % (each at most once every 30 minutes), the device going offline (once per outage, plus an info event when it comes back), `soilOk` becoming false (once per episode), and every `ALERT...` message sent by the ESP32 (this includes the tank-empty alerts, so the server does not make its own tank alerts). The bell shows alert events newest first; the "unread" state is kept in the browser (localStorage, by event id).
+
+### 9.4b Notifications and the server's own watchdog
+
+The server watches the device too, so a problem reaches a person even when nobody has the app open. Every 15 seconds a timer on the server checks the time of the last sync. Phone alerts use Telegram and work only when both Telegram secrets exist.
+
+- **Fault:** when a sync arrives with `fault` changing from `"none"` to a code, send **once per episode**: "🚨 Green Gardener: automatic mode STOPPED - <title>. Open the app to see what to check." When it goes back to `"none"`, send "✅ Green Gardener: fault cleared, automatic mode is running again." After a server restart one duplicate message is acceptable.
+- **Offline:** when no valid sync has arrived for **2 minutes**, send **once per outage**: "⚠ Green Gardener: the greenhouse has been offline for 2 minutes. The ESP32 keeps protecting the plants on its own, but check its power and Wi-Fi." When it returns after such a message, send "✅ Green Gardener: the greenhouse is back online."
+- Send with `fetch` to `https://api.telegram.org/bot<TOKEN>/sendMessage` (JSON `{chat_id, text}`, 5 second timeout). Send at most one message of each kind per 10 minutes (the test message is exempt). A failed send is logged **without the URL or the token** and never breaks the sync.
+- The in-app alerts (bell, banner) do not depend on Telegram. The server does not create its own alert event for a fault, because the ESP32 already sends an `ALERT: LOCKED ...` message.
+
+### 9.5 Storage
+
+Keep in **memory**: the latest telemetry, device info, the command queue and the last 100 events. Save to **Cloud Firestore** with the Firebase Admin SDK:
+
+| Document | Contents | When it is written |
+|----------|----------|--------------------|
+| `config/device` | `{ keyHash, createdAt }` | when the key is created or replaced |
+| `config/settings` | `{ rev, values }` | when settings change |
+| `members/{email}` | `{ role, name, addedAt }` | when the owner changes people |
+| `events/log` | `{ items: [last 100 events] }` | debounced, at most every 5 s |
+| `history/{YYYYMMDDHH}` (UTC hour) | `{ points: [ {t,temp,hum,soil,light}, ... ] }` | one point per minute (the average of that minute's syncs), flushed every 5 minutes and on shutdown |
+| `users/{uid}` | the person's preferences: units, theme, voice settings, plant, custom stage profiles | written by the front end |
+
+On start-up load `config/*`, the last 100 events and the last 60 minutes of history, so a restart loses at most a few minutes. Cache the `members` list in memory for 60 seconds. Stay inside the free Firestore quota (about 40,000 writes and 50,000 reads per day): history needs at most about 300 writes a day.
+
+`GET /api/history?range=` returns `{ "points": [ {t,temp,hum,soil,light}, ... ] }`: **1h** = 1-minute points, **24h** = 1-minute points, **7d** = 10-minute averages computed on the server (read at most 168 hourly documents and cache the result for 60 seconds).
+
+### 9.6 Security rules for the server
+- Validate every request body explicitly and reject anything unexpected with **400**. JSON body limit 100 KB (8 MB only for `/api/ai/analyze-plant`).
+- Rate limits: `/api/device/sync` 5 requests per second per IP; other API routes 20 per second per person; AI routes 10 per minute per person. Answer **429** when exceeded.
+- Never log request bodies, tokens, the device key or other secrets.
+- No wildcard CORS (same origin only), and add standard security headers (for example `helmet`).
+- Secrets come only from `process.env`. There are **no default users and no passwords anywhere**: sign-in is Google only.
+- **Firestore security rules** (write exactly this to `firestore.rules`). The server uses the Admin SDK, which bypasses these rules, so the browser may touch only its own preferences:
+```
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /users/{uid} {
+      allow read, write: if request.auth != null
+        && request.auth.token.email_verified == true
+        && request.auth.uid == uid
+        && exists(/databases/$(database)/documents/members/$(request.auth.token.email.lower()));
+    }
+  }
+}
+```
+Everything not listed is denied (in particular `members`, `config`, `events` and `history` cannot be read or written from the browser).
+
+### 9.7 Demo mode
+Demo mode runs entirely in the browser with fake data (no login, no server data calls): temperature drifting 22-34 °C, humidity 50-90 %, soil slowly drying and jumping up after a fake watering, light following a day/night curve, a fake device (`ESP32-GG-DEMO`, `192.168.1.142`, `3.2.1`, `-58 dBm`, plus fake `soilTemp` 18-26 °C, a matching `vpd`, `calDry` 3200, `calWet` 1400 and both tanks full, with the water tank turning empty for a minute now and then so the warning can be seen), fake events and history, and the same auto rules as section 10. Controls change the fake data. Show a small "Demo" banner whenever it is on.
+
+## 10. The hardware and the automatic rules
+ESP32 DevKit V1 with: DHT22 (temperature, humidity), capacitive soil moisture sensor, LDR light sensor, a servo that opens and closes the greenhouse lid, two pumps (water, liquid fertiliser) switched by a 2-channel relay, a DS18B20 soil temperature probe, two float switches that tell if the water and fertiliser tanks are empty, an RGB status LED (green = fine, yellow = no website, red blinking = problem, blue = a pump is running, fast red = safety lockout), an alarm buzzer, a RESET FAULT push button and a small 128x64 OLED screen on the greenhouse that rotates through 3 pages (air readings, soil temperature + VPD + tanks, system info) so people can read them without opening the app.
+
+Auto mode on the ESP32:
+- Lid opens when temperature is above `tempOpenC` OR humidity is above `humOpenPct`; closes when temperature is below `tempCloseC` AND humidity is below `humClosePct`. The automatic lid moves at most once a minute (anti-flutter).
+- Water pump runs for `waterSeconds` when soil is below `soilDryPct`, then waits at least 10 minutes, and runs at most 8 times a day.
+- Fertiliser pump rests at least 10 minutes between doses (also for the manual **Dose Fertilizer** button; the ESP32 then says "Fertiliser pump resting"). It runs for `fertSeconds` every `fertEveryHours`, only when soil is at least 40 % and the water pump is not running.
+- Safety: a pump never runs more than 15 s at a time, only one pump runs at once, and pumps will not start by themselves if the soil sensor looks unplugged.
+- **Tank protection:** a pump never starts, and stops at once if running, when its tank's float switch says empty (the ESP32 sends an `ALERT` message and the tank chip turns red). Auto watering and fertilising resume by themselves after the tank is refilled.
+- **Safety lockout (failsafe):** if the soil sensor or DHT22 gives no valid reading for about 10 seconds, if three automatic waterings in a row do not raise the soil moisture by at least 3 points (checked 2 minutes after each), if the 8 automatic waterings allowed per day are used up and the soil is still dry, or if the ESP32 crashes or loses power 3 times in a row, it **latches a fault**: both pumps stop, **all automatic watering, fertilising and lid movement stop**, the RGB light blinks red fast, the buzzer beeps briefly every 5 seconds, the OLED shows LOCKED, and the website is told (`fault` field). The lockout is saved in flash memory, so it **survives a power cut**. Manual buttons still work. It is cleared by holding the RESET FAULT button for 2 seconds or by the `clearFault` command; if the problem is still there it locks again.
+- VPD (vapour pressure deficit) is worked out on the ESP32 from air temperature and humidity.
+- Auto mode keeps working on the ESP32 even if Wi-Fi is down.
+
+## 11. Analytics tab (see screenshot 1)
+
+One large card titled **"Sensor Trends & Colorblind-Safe Analytics"** (thermometer icon) with the caption "Paired with distinct line styles, glyph icons, and exact numerical readouts". Top right: a segmented control **1h / 24h / 7d** (the active one is white, default 24h).
+
+Under the header, four **metric selector tiles** in a row (2 x 2 on phones), each with an icon, the metric name on the left and its line style in small mono text on the right. The selected tile is white with dark text:
+- **Temperature** (thermometer), line style **Solid**, salmon-red line
+- **Humidity** (droplets), **Dashed**, blue line
+- **Soil Moisture** (sprout), **Dotted**, green line
+- **Light Level** (sun), **Dash-dot**, yellow line
+
+Below that, a **Live Reading bar** (mono text): left `Live Reading: 24.0 °C` (the latest value, bold), right `Limit Line: 32 °C | Solid line` (the limit for this metric and the line style name). Limits come from the real settings: temperature = `tempOpenC`, humidity = `humOpenPct`, soil = `soilDryPct` (shown as "Dry below: 35 %"), light has no limit line.
+
+Then the **chart** in a rounded inner panel: a smooth line with a soft gradient fill under it, faint dashed horizontal grid lines, small muted axis labels (time on the x-axis in the user's local time, values on the y-axis), and the **limit line as an amber dashed horizontal line** with a small label such as `Limit: 32 °C` at its right end. Hovering or tapping shows a tooltip with the exact value and time. The chart must be understandable without colour (each metric has its own line style and icon).
+
+Under the chart show a small row of exact numbers for the selected range: **Min, Max, Average**.
+
+**Data:** the chart loads its points from `GET /api/history?range=1h|24h|7d` (section 9.5) and adds the newest values from `GET /api/state` as they arrive; in Demo mode it uses the simulator's history. Use Recharts, Chart.js or a similar library.
+
+## 12. Technical requirements
+- **Server:** Node.js + TypeScript with Express, `firebase-admin` and `@google/genai`. **Front end:** React + Vite (Tailwind is fine) and Recharts or Chart.js. Keep the code tidy: server modules for auth, device sync, commands and settings, history and storage, and Amy; front-end modules for the API client, the auth state, charts, the chamber drawing, Amy (chat, voice) and the Demo simulator.
+- On `SIGTERM` flush history and events to Firestore before exiting.
+- Handle errors without crashing: bad JSON, **401** (sign the person out gently), **403**, **409** (device offline), **429** (toast "Slow down a little"), and lost network.
+- The front end never stores tokens, keys or secrets in localStorage. It keeps only harmless preferences there (units, theme, unread alert ids), wrapped in try/catch.
+- Show times in the user's local time zone.
+- Accessibility: tap targets at least 44 px, good colour contrast, aria-labels on icon-only buttons, visible keyboard focus.
+
+## 13. Acceptance checklist (verify each item, fix any that fail)
+1. A signed-out visitor sees only the Login screen. "Try Demo mode" works with no account, no hardware and no server data calls.
+2. "Continue with Google" signs in, survives a page reload, and falls back to redirect sign-in if the popup is blocked.
+3. A Google account that is not the owner and not in `members` sees only the "Access pending" screen, with no greenhouse data.
+4. The owner can add a person by email as Controller or Viewer, change the role and remove the person. Emails are stored in lower case.
+5. **Server-side checks:** `GET /api/state` without a token gives 401; `POST /api/command` from a Viewer gives 403; `POST /api/device/key` from a Controller gives 403; `POST /api/device/sync` with a missing or wrong key gives 401 and reveals nothing.
+6. The look matches the screenshots: dark navy background with faint grid, dark cards, white active elements, mono capital section titles, the exact header layout.
+7. There are exactly four tabs (Dashboard, Controls, Health Scanner, Analytics) and **no Build Guide tab**. The Build Guide opens only from Settings.
+8. **Amy's widget (avatar + mic button) is visible in the bottom-right corner on every screen after login and on top of the Settings menu and the Build Guide.** On a phone it sits above the bottom navigation bar.
+9. Clicking Amy's avatar opens the chat panel. Clicking the mic starts hands-free voice chat (listen, answer, speak, listen again) and shows a friendly message where voice is not supported. Gemini is called only by the server.
+10. The device key is shown only once, only a SHA-256 hash is stored, and replacing the key makes the old key stop working immediately.
+11. The sync protocol matches section 9.3 exactly (field names, `seq`, `cmdAck`, `ageMs`, `settingsRev`). Commands older than 30 seconds are never sent, a `stop` removes undelivered water and fertiliser commands, and an Offline device gives 409 without queuing.
+12. The device is shown Offline when no valid sync has arrived for 15 seconds, and the status caption shows `BUS OFFLINE`.
+13. All setpoint sliders use exactly the ranges in section 9.3, "close" values cannot be saved if they are not lower than "open" values, and the server rejects out-of-range values with 400.
+14. Stage profiles ask for confirmation before applying and send one `POST /api/settings` with values inside the allowed ranges.
+15. Controls are disabled when the device is Offline or the person is a Viewer, the STOP PUMPS button always works for Controllers and the Owner, and pump buttons ask for confirmation at 10 s or more and cannot be spammed.
+16. A null temperature or humidity shows "--" with an amber tag and never crashes the app.
+17. Amy builds her context on the server from live data, never sends commands, and the "Suggested settings" card only fills the setpoints.
+18. Alerts are created on the server without duplicates and appear in the bell for every approved person.
+19. The Analytics tab has the 1h / 24h / 7d switch, four metric tiles with different line styles, the Live Reading bar, the amber dashed limit line, and Min / Max / Average, with data from `/api/history`.
+20. There is no grow-light control, no lux, no ml and no angle slider anywhere (section 1b).
+21. No secret (`GEMINI_API_KEY`, the device key, any password) appears anywhere in the front-end code, the repository or the logs, and there are no default users or passwords. `firestore.rules` matches section 9.6.
+22. The Build Guide (inside Settings) shows the parts, the pin table and the full code with a working Copy button.
+23. The Dashboard shows the extra row with SOIL TEMP, VPD, WATER TANK and FERT TANK. Null values show "--", empty tanks show a red `EMPTY` tag, and **Water Now** / **Dose Fertilizer** are disabled with a caption when their tank is empty.
+24. The Soil Sensor Calibration card sends `calibrate` commands (confirmation first), shows `soilRaw`, `calDry` and `calWet`, is disabled for Viewers and offline, and the server rejects any `target` other than `soilDry` / `soilWet` with 400.
+25. With `fault` not `"none"` a red banner is visible on every tab with the right title, explanation and checklist from section 2c; it cannot be dismissed, the header shows `LOCKED`, the mode chips turn red, and the Health Scanner shows a Fault row and the score is at most 40.
+26. **"I fixed it - restart automatic mode"** sends `clearFault` after a confirmation, is disabled for Viewers and when offline; the server gives 403 to a Viewer, 409 when offline and 400 for a bad `fault` value or extra fields. Amy explains the fault but never sends `clearFault`.
+27. Phone alerts are optional: with the Telegram secrets missing, nothing breaks and Settings shows `Not set up`; with them present the owner's test button works, a lockout sends one message per episode, being offline for 2 minutes sends one message per outage, there is a "back online" and a "fault cleared" message, messages are limited to one per kind per 10 minutes, and the token never appears in the front end, the logs or any response.
+28. Browser notifications are requested only after the person presses Enable, and Demo mode can simulate every fault.
+29. The layout works on a 360 px wide phone screen with no sideways scrolling, in both dark and light mode.

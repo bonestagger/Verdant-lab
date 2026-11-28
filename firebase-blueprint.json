@@ -1,0 +1,118 @@
+{
+  "entities": {
+    "Member": {
+      "title": "Member",
+      "description": "Approved greenhouse member authorized by the owner.",
+      "type": "object",
+      "properties": {
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 254,
+          "description": "Normalized lowercase Google email address"
+        },
+        "name": {
+          "type": "string",
+          "maxLength": 100,
+          "description": "Display name of the member"
+        },
+        "role": {
+          "type": "string",
+          "enum": ["owner", "controller", "viewer"],
+          "description": "Access role assigned to this member"
+        },
+        "addedAt": {
+          "type": "number",
+          "description": "Unix timestamp in seconds when the member was added"
+        }
+      },
+      "required": ["email", "role", "addedAt"]
+    },
+    "DeviceConfig": {
+      "title": "DeviceConfig",
+      "description": "Hashed ESP32 device key metadata stored by the owner.",
+      "type": "object",
+      "properties": {
+        "keyHash": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "SHA-256 hex hash of the ESP32 device key"
+        },
+        "createdAt": {
+          "type": "number",
+          "description": "Unix timestamp in seconds when the key was created"
+        }
+      },
+      "required": ["keyHash", "createdAt"]
+    },
+    "SettingsConfig": {
+      "title": "SettingsConfig",
+      "description": "Current greenhouse climate and irrigation target setpoints.",
+      "type": "object",
+      "properties": {
+        "rev": {
+          "type": "number",
+          "description": "Monotonically increasing settings revision number"
+        },
+        "values": {
+          "type": "object",
+          "description": "Validated greenhouse setpoint values"
+        }
+      },
+      "required": ["rev", "values"]
+    },
+    "UserPreferences": {
+      "title": "UserPreferences",
+      "description": "Per-user display, Amy voice, plant name, and custom stage preferences.",
+      "type": "object",
+      "properties": {
+        "tempUnit": {
+          "type": "string",
+          "enum": ["C", "F"],
+          "description": "Preferred temperature display unit"
+        },
+        "themePref": {
+          "type": "string",
+          "enum": ["dark", "light", "system"],
+          "description": "Preferred UI color theme"
+        },
+        "plantName": {
+          "type": "string",
+          "maxLength": 100,
+          "description": "Name of the plant the user is growing"
+        },
+        "voiceSettings": {
+          "type": "object",
+          "description": "Amy speech synthesis and recognition preferences"
+        },
+        "customStages": {
+          "type": "array",
+          "description": "Up to 4 custom stage profile presets"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Last preferences update timestamp"
+        }
+      }
+    }
+  },
+  "firestore": {
+    "/members/{memberEmail}": {
+      "schema": { "$ref": "#/entities/Member" },
+      "description": "Approved users keyed by normalized lowercase Google email."
+    },
+    "/config/device": {
+      "schema": { "$ref": "#/entities/DeviceConfig" },
+      "description": "Owner-managed SHA-256 hash of the ESP32 device key."
+    },
+    "/config/settings": {
+      "schema": { "$ref": "#/entities/SettingsConfig" },
+      "description": "Persisted greenhouse setpoint values and revision."
+    },
+    "/users/{uid}": {
+      "schema": { "$ref": "#/entities/UserPreferences" },
+      "description": "Private user preferences keyed by Firebase Auth UID."
+    }
+  }
+}
