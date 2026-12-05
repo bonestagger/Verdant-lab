@@ -60,7 +60,7 @@ export const ESP32_SOURCE_CODE = `/*
   Status : Use this website or the Serial Monitor.
   Safety : SAFETY LOCKOUT. If a sensor stops working, watering does not make the soil wetter,
            the daily watering limit is hit, or the board keeps crashing, ALL AUTOMATIC pump and
-           lid actions stop and the website (and your phone, if Telegram is set up) is told.
+           lid actions stop and the website is told.
            It stays locked, even after a power cut, until you hold the RESET button for 2 seconds
            or press "Restart automatic mode" on the website. The grow light keeps working during
            a lockout.

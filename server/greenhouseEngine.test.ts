@@ -4,23 +4,23 @@ import {
   ALERT_COOLDOWN_MS,
   COMMAND_MAX_AGE_MS,
   DEVICE_ONLINE_TIMEOUT_MS,
-  OFFLINE_TELEGRAM_MS,
   applyClientSettingsUpdate,
+  buildCompactedCloudBackup,
+  buildFullJsonBackup,
   buildStateResponse,
   checkOfflineTransition,
-  checkTwoMinuteOfflineWatchdog,
   createEngineState,
   enqueueCommand,
   generateDeviceKey,
   handleDeviceSync,
   hashDeviceKey,
   isDeviceOnline,
+  mergeImportedHistoryAndEvents,
   queryHistory,
   validateCommandInput,
   validateDeviceSyncBody,
   verifyDeviceKey,
 } from './greenhouseEngine';
-import { TELEGRAM_KIND_COOLDOWN_MS, TelegramNotifier } from './telegram';
 
 function makeValidSync(overrides: Record<string, unknown> = {}) {
   return {
@@ -519,90 +519,67 @@ test('v3.2.1 fault validation, strict clearFault command, and lockout transition
   assert.equal(state.telemetry?.fault, 'none');
 });
 
-test('2-minute offline watchdog fires once per outage and resets when device returns', () => {
+test('buildCompactedCloudBackup, buildFullJsonBackup, and mergeImportedHistoryAndEvents preserve and deduplicate data', () => {
   const state = createEngineState();
-  const t0 = 1_790_000_000_000;
+  const nowMs = 1_790_000_000_000;
+  const nowSec = Math.floor(nowMs / 1000);
 
-  // Never seen -> watchdog does not fire
-  assert.equal(checkTwoMinuteOfflineWatchdog(state, t0 + OFFLINE_TELEGRAM_MS + 5000), false);
+  // Add older history (>8h ago) across two timestamps in the same 15-min bucket
+  const oldBucketBase = Math.floor((nowSec - 12 * 3600) / 900) * 900;
+  const recentT1 = nowSec - 300;
+  const recentT2 = nowSec - 120;
 
-  const sOk = validateDeviceSyncBody(makeValidSync());
-  assert.ok(sOk.ok);
-  if (!sOk.ok) return;
-
-  handleDeviceSync(state, sOk.data, t0);
-  // Before 2 minutes -> false
-  assert.equal(checkTwoMinuteOfflineWatchdog(state, t0 + OFFLINE_TELEGRAM_MS - 1000), false);
-  // At 2 minutes -> fires once
-  assert.equal(checkTwoMinuteOfflineWatchdog(state, t0 + OFFLINE_TELEGRAM_MS), true);
-  // Subsequent ticks during same outage -> false
-  assert.equal(checkTwoMinuteOfflineWatchdog(state, t0 + OFFLINE_TELEGRAM_MS + 15_000), false);
-
-  // Device comes back online -> signals returnedAfterTwoMinOffline = true once
-  const backRes = handleDeviceSync(state, sOk.data, t0 + OFFLINE_TELEGRAM_MS + 30_000);
-  assert.equal(backRes.returnedAfterTwoMinOffline, true);
-  assert.equal(state.telegramOfflineAlertSent, false);
-
-  const nextRes = handleDeviceSync(state, sOk.data, t0 + OFFLINE_TELEGRAM_MS + 33_000);
-  assert.equal(nextRes.returnedAfterTwoMinOffline, false);
-});
-
-test('TelegramNotifier handles unconfigured 503, 10-min per-kind cooldown, test exemption, and secret-free logging', async () => {
-  const unconfigured = new TelegramNotifier({ getConfig: () => null });
-  assert.equal(unconfigured.isConfigured(), false);
-  const testUnconf = await unconfigured.sendTestMessage();
-  assert.deepEqual(testUnconf, { ok: false, status: 503, error: 'not_configured' });
-  assert.equal(await unconfigured.onFaultTransition('none', 'soil_sensor', 1000), false);
-
-  const sent: Array<{ url: string; body: { chat_id: string; text: string } }> = [];
-  const logs: string[] = [];
-  const secretToken = '999999:SUPER_SECRET_BOT_TOKEN_DO_NOT_LOG';
-  const notifier = new TelegramNotifier({
-    getConfig: () => ({ botToken: secretToken, chatId: '123456789' }),
-    fetchImpl: async (url, init) => {
-      sent.push({ url, body: JSON.parse(String(init?.body || '{}')) });
-      return { ok: true, status: 200 };
+  const seed = mergeImportedHistoryAndEvents(
+    state,
+    {
+      history: [
+        { t: oldBucketBase + 60, temp: 22.0, hum: 60.0, soil: 40, light: 50 },
+        { t: oldBucketBase + 180, temp: 26.0, hum: 70.0, soil: 50, light: 70 },
+        { t: recentT1, temp: 25.5, hum: 64.0, soil: 48, light: 65 },
+        { t: recentT2, temp: 26.1, hum: 63.0, soil: 47, light: 68 },
+        // Out-of-range / invalid points should be ignored
+        { t: nowSec - 10 * 24 * 3600, temp: 20, hum: 50, soil: 50, light: 50 },
+        { t: recentT2 + 10, temp: 20, hum: 50, soil: 150, light: 50 },
+      ],
+      events: [
+        { id: 'ev-1', t: nowSec - 600, level: 'info', text: 'Watering 5 s (soil 32%)' },
+        { id: 'ev-2', t: nowSec - 100, level: 'alert', text: 'ALERT: Air temperature high' },
+      ],
     },
-    logger: (msg) => logs.push(msg),
-  });
-
-  assert.equal(notifier.isConfigured(), true);
-  const t0 = 1_790_000_000_000;
-
-  // Fault alert sends once, then rate-limited for 10 min
-  assert.equal(await notifier.onFaultTransition('none', 'no_effect', t0), true);
-  assert.equal(await notifier.onFaultTransition('none', 'soil_sensor', t0 + 60_000), false);
-  assert.equal(sent.length, 1);
-  assert.ok(sent[0].body.text.includes('Watering is not wetting the soil'));
-
-  // Different kind (fault_cleared) is NOT blocked by fault cooldown
-  assert.equal(await notifier.onFaultTransition('no_effect', 'none', t0 + 60_000), true);
-  assert.equal(sent.length, 2);
-
-  // Test message is exempt from cooldown and can be sent back-to-back
-  assert.deepEqual(await notifier.sendTestMessage(), { ok: true });
-  assert.deepEqual(await notifier.sendTestMessage(), { ok: true });
-  assert.equal(sent.length, 4);
-  assert.equal(sent[2].body.text, 'Verdant test message');
-
-  // After 10-minute cooldown expires, fault alert sends again
-  assert.equal(
-    await notifier.onFaultTransition('none', 'water_limit', t0 + TELEGRAM_KIND_COOLDOWN_MS),
-    true,
+    nowMs,
   );
-  assert.equal(sent.length, 5);
+  assert.equal(seed.ok, true);
+  if (!seed.ok) return;
+  assert.equal(seed.addedHistory, 4);
+  assert.equal(seed.addedEvents, 2);
 
-  // Failed HTTP / thrown errors never leak bot token or URL in logs
-  const failing = new TelegramNotifier({
-    getConfig: () => ({ botToken: secretToken, chatId: '123456789' }),
-    fetchImpl: async () => ({ ok: false, status: 403 }),
-    logger: (msg) => logs.push(msg),
-  });
-  const failTest = await failing.sendTestMessage();
-  assert.equal(failTest.ok, false);
-  assert.ok(logs.length > 0);
-  for (const line of logs) {
-    assert.ok(!line.includes(secretToken), 'Bot token must never appear in logs');
-    assert.ok(!line.includes('api.telegram.org'), 'Telegram URL must never appear in logs');
+  // Full JSON backup retains all 4 fine points and both events
+  const full = buildFullJsonBackup(state, nowMs);
+  assert.equal(full.version, 1);
+  assert.equal(full.history.length, 4);
+  assert.equal(full.events.length, 2);
+  assert.equal(full.events[0].id, 'ev-2'); // newest first
+
+  // Compacted cloud backup averages the two >8h points into one 15-min bucket and keeps the 2 recent fine points
+  const cloud = buildCompactedCloudBackup(state, nowMs);
+  assert.equal(cloud.history.length, 3);
+  assert.equal(cloud.history[0].t, oldBucketBase);
+  assert.equal(cloud.history[0].temp, 24);
+  assert.equal(cloud.history[0].hum, 65);
+  assert.equal(cloud.history[0].soil, 45);
+  assert.equal(cloud.history[0].light, 60);
+  assert.equal(cloud.history[1].t, recentT1);
+  assert.equal(cloud.history[2].t, recentT2);
+
+  // Re-importing the exact same backup into the same state deduplicates everything
+  const dup = mergeImportedHistoryAndEvents(state, full, nowMs);
+  assert.equal(dup.ok, true);
+  if (dup.ok) {
+    assert.equal(dup.addedHistory, 0);
+    assert.equal(dup.addedEvents, 0);
   }
+
+  // Invalid payload rejected cleanly
+  assert.equal(mergeImportedHistoryAndEvents(state, 'not-an-object', nowMs).ok, false);
+  assert.equal(mergeImportedHistoryAndEvents(state, { foo: 'bar' }, nowMs).ok, false);
 });

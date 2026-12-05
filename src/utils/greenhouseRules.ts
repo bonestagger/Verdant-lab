@@ -1,10 +1,20 @@
 import type {
+  ChartEventMarker,
   EditableSettingKey,
+  EventCategory,
   EventItem,
   FaultCode,
   HealthScoreResult,
   HistoryPoint,
+  MarkerEventCategory,
+  PreparedSetpointProposal,
+  PumpFlowRates,
+  ReservoirConfig,
+  ReservoirEstimates,
+  ReservoirTankEstimate,
+  SetpointDiffRow,
   Settings,
+  SettingsPatch,
   SixHourSummary,
   StageProfile,
   StoredReading,
@@ -985,3 +995,821 @@ export function sanitizeForSpeech(text: string): string {
     .replace(/\s+/g, ' ')
     .trim();
 }
+
+const AMY_CASUAL_PHRASE_RE =
+  /^(hi+|hello+|hey+|heya|hiya|yo|sup|what'?s\s+up|good\s+(morning|afternoon|evening|night)|greetings|namaste|hola|how\s+are\s+you(\s+doing)?|how'?s\s+it\s+going|who\s+are\s+you|what'?s\s+your\s+name|what\s+can\s+you\s+do|thanks|thank\s+you|thx|ty|ok|okay|got\s+it|cool|nice|great|awesome|sounds\s+good|bye|goodbye|see\s+you|later|sorry|my\s+bad)(\s+amy)?[\s!?.]*$/i;
+
+export function getAmyThinkingStatus(query: string): string {
+  const trimmed = query.trim();
+  if (!trimmed) return 'Amy is thinking...';
+  const q = trimmed.toLowerCase();
+
+  if (AMY_CASUAL_PHRASE_RE.test(trimmed)) {
+    return 'Amy is typing a reply...';
+  }
+  if (
+    /\b(lockouts?|locked|faults?|errors?|crash\w*|unplugged|fix\w*|broken|problems?|alarms?|alerts?)\b/.test(
+      q,
+    )
+  ) {
+    return 'Amy is checking the safety status...';
+  }
+  if (/\b(fert|fertilis\w*|fertiliz\w*|nutrients?|feed\w*|dos\w*)\b/.test(q)) {
+    return 'Amy is checking fertiliser schedule and tank...';
+  }
+  if (
+    /\b(water\w*|soil|dry\w*|wet\w*|moisture|pumps?|tanks?|refill\w*|calibrat\w*|thirsty)\b/.test(
+      q,
+    )
+  ) {
+    return 'Amy is checking soil moisture and water tank...';
+  }
+  if (
+    /\b(grow\s*lights?|growlights?|lights?|lighting|bright\w*|dark\w*|lamps?|neopixels?|leds?|ldr|sun\w*)\b/.test(
+      q,
+    )
+  ) {
+    return 'Amy is checking light levels and grow light...';
+  }
+  if (
+    /\b(lids?|vents?|venting|servos?|open\w*|clos\w*|temps?|temperatures?|heat\w*|hot\w*|cold\w*|warm\w*|cool\w*|humid\w*|vpd|climate|air)\b/.test(
+      q,
+    )
+  ) {
+    return 'Amy is checking temperature, humidity, and lid...';
+  }
+  if (
+    /\b(settings?|setpoints?|thresholds?|stages?|profiles?|germinat\w*|vegetative|flower\w*|seedlings?|schedules?|modes?)\b/.test(
+      q,
+    )
+  ) {
+    return 'Amy is reviewing your greenhouse settings...';
+  }
+  if (
+    /\b(history|trends?|charts?|graphs?|logs?|events?|yesterday|today|weeks?|hours?)\b/.test(
+      q,
+    )
+  ) {
+    return 'Amy is looking over recent greenhouse trends...';
+  }
+  if (
+    /\b(wires?|wiring|pins?|gpios?|esp32|wifi|wi-fi|offline|online|firmware|relays?|buttons?|hardware|build)\b/.test(
+      q,
+    )
+  ) {
+    return 'Amy is checking ESP32 status and wiring...';
+  }
+  if (
+    /\b(plants?|leaf|leaves|yellow\w*|brown\w*|wilt\w*|droop\w*|spots?|pests?|health\w*|doing|sensors?|status|grow\w*)\b/.test(
+      q,
+    )
+  ) {
+    return 'Amy is checking your plant and live sensors...';
+  }
+
+  return 'Amy is thinking...';
+}
+
+export const DEFAULT_PUMP_FLOW_RATES: PumpFlowRates = {
+  waterMlPerSec: 20,
+  fertMlPerSec: 5,
+};
+
+export interface PumpUsageBucket {
+  waterRuns: number;
+  waterSeconds: number;
+  waterMl: number;
+  fertRuns: number;
+  fertSeconds: number;
+  fertMl: number;
+}
+
+export interface PumpUsageSummary {
+  today: PumpUsageBucket;
+  week: PumpUsageBucket;
+  allTime: PumpUsageBucket;
+}
+
+interface ParsedPumpRun {
+  tsMs: number;
+  kind: 'water' | 'fert';
+  seconds: number;
+  isCommandEcho: boolean;
+}
+
+export function parsePumpRunFromEventText(
+  text: string,
+): { kind: 'water' | 'fert'; seconds: number; isCommandEcho: boolean } | null {
+  const trimmed = text.trim();
+  if (!trimmed) return null;
+
+  // ESP32 / Demo automatic & manual execution events
+  const autoWater = trimmed.match(/^Watering\s+(\d+(?:\.\d+)?)\s*s\b/i);
+  if (autoWater) {
+    return { kind: 'water', seconds: Number(autoWater[1]), isCommandEcho: false };
+  }
+  const manualWater = trimmed.match(/^Manual\s+watering\s+for\s+(\d+(?:\.\d+)?)\s*s\b/i);
+  if (manualWater) {
+    return { kind: 'water', seconds: Number(manualWater[1]), isCommandEcho: false };
+  }
+  const autoFert = trimmed.match(/^Fertili[sz]er\s+given\s+for\s+(\d+(?:\.\d+)?)\s*s\b/i);
+  if (autoFert) {
+    return { kind: 'fert', seconds: Number(autoFert[1]), isCommandEcho: false };
+  }
+  const manualFert = trimmed.match(/^Manual\s+fertili[sz]er\s+for\s+(\d+(?:\.\d+)?)\s*s\b/i);
+  if (manualFert) {
+    return { kind: 'fert', seconds: Number(manualFert[1]), isCommandEcho: false };
+  }
+
+  // Server command-queued echo events ("Water 5 s sent by Sidhant" / "Fertiliser 2 s sent by Sidhant")
+  const cmdWater = trimmed.match(/^Water\s+(\d+(?:\.\d+)?)\s*s\s+sent\s+by\b/i);
+  if (cmdWater) {
+    return { kind: 'water', seconds: Number(cmdWater[1]), isCommandEcho: true };
+  }
+  const cmdFert = trimmed.match(/^Fertili[sz]er\s+(\d+(?:\.\d+)?)\s*s\s+sent\s+by\b/i);
+  if (cmdFert) {
+    return { kind: 'fert', seconds: Number(cmdFert[1]), isCommandEcho: true };
+  }
+
+  return null;
+}
+
+function extractDeduplicatedPumpRuns(
+  events: EventItem[],
+  nowMs: number,
+): ParsedPumpRun[] {
+  const parsed: ParsedPumpRun[] = [];
+  for (const ev of events) {
+    if (ev.tsMs > nowMs + 60_000) continue;
+    const match = parsePumpRunFromEventText(ev.text);
+    if (!match || !Number.isFinite(match.seconds) || match.seconds <= 0) continue;
+    parsed.push({
+      tsMs: ev.tsMs,
+      kind: match.kind,
+      seconds: match.seconds,
+      isCommandEcho: match.isCommandEcho,
+    });
+  }
+
+  // Sort chronologically and deduplicate paired "sent by" + ESP32 execution events within 20 s
+  parsed.sort((a, b) => a.tsMs - b.tsMs);
+  const deduped: ParsedPumpRun[] = [];
+  for (const run of parsed) {
+    const duplicateIdx = deduped.findIndex(
+      (prev) =>
+        prev.kind === run.kind &&
+        prev.seconds === run.seconds &&
+        prev.isCommandEcho !== run.isCommandEcho &&
+        Math.abs(run.tsMs - prev.tsMs) <= 20_000,
+    );
+    if (duplicateIdx >= 0) {
+      if (!run.isCommandEcho && deduped[duplicateIdx].isCommandEcho) {
+        deduped[duplicateIdx] = run;
+      }
+      continue;
+    }
+    deduped.push(run);
+  }
+  return deduped;
+}
+
+export function computePumpUsage(
+  events: EventItem[],
+  flowRates: PumpFlowRates = DEFAULT_PUMP_FLOW_RATES,
+  nowMs = Date.now(),
+): PumpUsageSummary {
+  const weekCutoff = nowMs - 7 * 24 * 3600_000;
+  const dayCutoff = nowMs - 24 * 3600_000;
+
+  const deduped = extractDeduplicatedPumpRuns(events, nowMs);
+
+  const waterRate = Math.max(1, flowRates.waterMlPerSec);
+  const fertRate = Math.max(0.5, flowRates.fertMlPerSec);
+
+  const emptyBucket = (): PumpUsageBucket => ({
+    waterRuns: 0,
+    waterSeconds: 0,
+    waterMl: 0,
+    fertRuns: 0,
+    fertSeconds: 0,
+    fertMl: 0,
+  });
+
+  const today = emptyBucket();
+  const week = emptyBucket();
+  const allTime = emptyBucket();
+
+  const addTo = (bucket: PumpUsageBucket, run: ParsedPumpRun) => {
+    if (run.kind === 'water') {
+      bucket.waterRuns += 1;
+      bucket.waterSeconds += run.seconds;
+      bucket.waterMl += run.seconds * waterRate;
+    } else {
+      bucket.fertRuns += 1;
+      bucket.fertSeconds += run.seconds;
+      bucket.fertMl += run.seconds * fertRate;
+    }
+  };
+
+  for (const run of deduped) {
+    addTo(allTime, run);
+    if (run.tsMs >= weekCutoff) {
+      addTo(week, run);
+    }
+    if (run.tsMs >= dayCutoff) {
+      addTo(today, run);
+    }
+  }
+
+  return { today, week, allTime };
+}
+
+export function formatVolumeMl(ml: number): string {
+  if (!Number.isFinite(ml) || ml <= 0) return '0 mL';
+  if (ml >= 1000) {
+    const liters = (ml / 1000).toFixed(2).replace(/\.?0+$/, '');
+    return `${liters} L`;
+  }
+  return `${Math.round(ml)} mL`;
+}
+
+export const DEFAULT_RESERVOIR_CONFIG: ReservoirConfig = {
+  waterCapacityMl: 2000,
+  fertCapacityMl: 500,
+  waterRefilledAtMs: 0,
+  fertRefilledAtMs: 0,
+};
+
+export function clampReservoirConfig(
+  raw: Partial<ReservoirConfig> | null | undefined,
+): ReservoirConfig {
+  const waterCap =
+    typeof raw?.waterCapacityMl === 'number' && Number.isFinite(raw.waterCapacityMl)
+      ? Math.round(Math.min(50000, Math.max(100, raw.waterCapacityMl)))
+      : DEFAULT_RESERVOIR_CONFIG.waterCapacityMl;
+  const fertCap =
+    typeof raw?.fertCapacityMl === 'number' && Number.isFinite(raw.fertCapacityMl)
+      ? Math.round(Math.min(20000, Math.max(50, raw.fertCapacityMl)))
+      : DEFAULT_RESERVOIR_CONFIG.fertCapacityMl;
+  const waterRefilledAtMs =
+    typeof raw?.waterRefilledAtMs === 'number' &&
+    Number.isFinite(raw.waterRefilledAtMs) &&
+    raw.waterRefilledAtMs >= 0
+      ? Math.floor(raw.waterRefilledAtMs)
+      : 0;
+  const fertRefilledAtMs =
+    typeof raw?.fertRefilledAtMs === 'number' &&
+    Number.isFinite(raw.fertRefilledAtMs) &&
+    raw.fertRefilledAtMs >= 0
+      ? Math.floor(raw.fertRefilledAtMs)
+      : 0;
+  const updatedAt =
+    typeof raw?.updatedAt === 'number' &&
+    Number.isFinite(raw.updatedAt) &&
+    raw.updatedAt >= 0
+      ? Math.floor(raw.updatedAt)
+      : undefined;
+
+  return updatedAt !== undefined
+    ? {
+        waterCapacityMl: waterCap,
+        fertCapacityMl: fertCap,
+        waterRefilledAtMs,
+        fertRefilledAtMs,
+        updatedAt,
+      }
+    : {
+        waterCapacityMl: waterCap,
+        fertCapacityMl: fertCap,
+        waterRefilledAtMs,
+        fertRefilledAtMs,
+      };
+}
+
+export function classifyEventCategory(
+  ev: Pick<EventItem, 'text' | 'isAlert'>,
+): EventCategory {
+  const text = (ev.text ?? '').trim();
+  if (
+    ev.isAlert ||
+    /^alert\b/i.test(text) ||
+    /\b(locked|fault|empty|crash|refused)\b/i.test(text)
+  ) {
+    return 'alert';
+  }
+  const pumpRun = parsePumpRunFromEventText(text);
+  if (pumpRun?.kind === 'water') return 'water';
+  if (pumpRun?.kind === 'fert') return 'fert';
+
+  if (/\b(water(ed|ing)?|water\s+(tank|reservoir)\s+refilled)\b/i.test(text)) {
+    return 'water';
+  }
+  if (/\b(fertili[sz]er|nutrient|dos(e|ed|ing))\b/i.test(text)) {
+    return 'fert';
+  }
+  if (/\b(lid|vent)\b/i.test(text)) {
+    return 'vent';
+  }
+  return 'system';
+}
+
+const MARKER_PRIORITY: Record<MarkerEventCategory, number> = {
+  alert: 4,
+  water: 3,
+  fert: 2,
+  vent: 1,
+};
+
+export function mapEventsToChartMarkers(
+  seriesPoints: Array<{ tsMs: number }>,
+  events: EventItem[],
+  enabledCategories: Record<MarkerEventCategory, boolean>,
+): ChartEventMarker[] {
+  if (seriesPoints.length === 0 || events.length === 0) return [];
+
+  const minTs = seriesPoints[0].tsMs;
+  const maxTs = seriesPoints[seriesPoints.length - 1].tsMs;
+  const spanMs = Math.max(0, maxTs - minTs);
+  const toleranceMs = Math.min(15 * 60_000, Math.max(3 * 60_000, spanMs * 0.02));
+
+  const grouped = new Map<number, ChartEventMarker>();
+
+  for (const ev of events) {
+    const category = classifyEventCategory(ev);
+    if (category === 'system') continue;
+    if (!enabledCategories[category]) continue;
+    if (ev.tsMs < minTs - toleranceMs || ev.tsMs > maxTs + toleranceMs) continue;
+
+    // Binary search for closest series point index
+    let lo = 0;
+    let hi = seriesPoints.length - 1;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (seriesPoints[mid].tsMs < ev.tsMs) {
+        lo = mid + 1;
+      } else {
+        hi = mid;
+      }
+    }
+    let bestIdx = lo;
+    if (
+      lo > 0 &&
+      Math.abs(seriesPoints[lo - 1].tsMs - ev.tsMs) <
+        Math.abs(seriesPoints[lo].tsMs - ev.tsMs)
+    ) {
+      bestIdx = lo - 1;
+    }
+
+    const entry = {
+      id: ev.id,
+      tsMs: ev.tsMs,
+      text: ev.text,
+      category,
+    };
+
+    const existing = grouped.get(bestIdx);
+    if (existing) {
+      existing.events.push(entry);
+      if (MARKER_PRIORITY[category] > MARKER_PRIORITY[existing.primaryCategory]) {
+        existing.primaryCategory = category;
+      }
+    } else {
+      grouped.set(bestIdx, {
+        index: bestIdx,
+        tsMs: seriesPoints[bestIdx].tsMs,
+        primaryCategory: category,
+        events: [entry],
+      });
+    }
+  }
+
+  const markers = Array.from(grouped.values()).sort((a, b) => a.index - b.index);
+  for (const m of markers) {
+    m.events.sort((a, b) => b.tsMs - a.tsMs);
+  }
+  return markers;
+}
+
+export function computeReservoirEstimates(params: {
+  events: EventItem[];
+  config: ReservoirConfig;
+  flowRates?: PumpFlowRates;
+  settings: Settings;
+  waterTankOk?: boolean;
+  fertTankOk?: boolean;
+  nowMs?: number;
+}): ReservoirEstimates {
+  const nowMs = params.nowMs ?? Date.now();
+  const cfg = clampReservoirConfig(params.config);
+  const rates = params.flowRates ?? DEFAULT_PUMP_FLOW_RATES;
+  const waterRate = Math.max(1, rates.waterMlPerSec);
+  const fertRate = Math.max(0.5, rates.fertMlPerSec);
+  const deduped = extractDeduplicatedPumpRuns(params.events, nowMs);
+
+  const weekCutoff = nowMs - 7 * 86_400_000;
+  // Estimate observed window length in days from available week events (clamped to [1, 7])
+  const weekEventTimestamps = params.events
+    .map((e) => e.tsMs)
+    .filter((t) => t >= weekCutoff && t <= nowMs + 60_000);
+  const earliestWeekTs =
+    weekEventTimestamps.length > 0 ? Math.min(...weekEventTimestamps) : nowMs;
+  const observedSpanDays = Math.max(
+    1,
+    Math.min(7, (nowMs - earliestWeekTs) / 86_400_000),
+  );
+
+  const buildTank = (
+    kind: 'water' | 'fert',
+    capacityMl: number,
+    refilledAtMs: number,
+    rateMlPerSec: number,
+    tankOk: boolean | undefined,
+  ): ReservoirTankEstimate => {
+    const runsForKind = deduped.filter((r) => r.kind === kind);
+    const runsSinceRefill =
+      refilledAtMs > 0
+        ? runsForKind.filter((r) => r.tsMs > refilledAtMs)
+        : runsForKind;
+
+    const usedSinceRefillMl = Math.round(
+      runsSinceRefill.reduce((sum, r) => sum + r.seconds * rateMlPerSec, 0),
+    );
+
+    const weekRuns = runsForKind.filter((r) => r.tsMs >= weekCutoff);
+    const weekMl = weekRuns.reduce(
+      (sum, r) => sum + r.seconds * rateMlPerSec,
+      0,
+    );
+
+    let dailyBurnMl = 0;
+    let burnSource: 'history' | 'schedule' | 'idle' = 'idle';
+
+    if (kind === 'water') {
+      if (weekRuns.length >= 1 && weekMl > 0) {
+        dailyBurnMl = Number((weekMl / observedSpanDays).toFixed(1));
+        burnSource = 'history';
+      }
+    } else {
+      if (weekRuns.length >= 2 && weekMl > 0) {
+        dailyBurnMl = Number((weekMl / observedSpanDays).toFixed(1));
+        burnSource = 'history';
+      } else if (
+        params.settings.fertSeconds > 0 &&
+        params.settings.fertEveryHours > 0
+      ) {
+        const doseMl = params.settings.fertSeconds * rateMlPerSec;
+        const intervalDays = params.settings.fertEveryHours / 24;
+        dailyBurnMl = Number((doseMl / intervalDays).toFixed(2));
+        burnSource = 'schedule';
+      }
+    }
+
+    // Physical hardware float switch always overrides software estimate
+    if (tankOk === false) {
+      return {
+        kind,
+        capacityMl,
+        refilledAtMs,
+        usedSinceRefillMl,
+        remainingMl: 0,
+        remainingPct: 0,
+        dailyBurnMl,
+        daysRemaining: 0,
+        burnSource,
+        status: 'empty-sensor',
+      };
+    }
+
+    const remainingMl = Math.max(0, Math.round(capacityMl - usedSinceRefillMl));
+    const remainingPct =
+      capacityMl > 0
+        ? Math.min(100, Math.max(0, Math.round((remainingMl / capacityMl) * 100)))
+        : 0;
+
+    const daysRemaining =
+      dailyBurnMl > 0 ? Number((remainingMl / dailyBurnMl).toFixed(1)) : null;
+
+    let status: ReservoirTankEstimate['status'] = 'ok';
+    if (remainingMl <= 0) {
+      status = 'empty-estimate';
+    } else if (
+      (daysRemaining !== null && daysRemaining < 2) ||
+      remainingPct <= 15
+    ) {
+      status = 'low';
+    }
+
+    return {
+      kind,
+      capacityMl,
+      refilledAtMs,
+      usedSinceRefillMl,
+      remainingMl,
+      remainingPct,
+      dailyBurnMl,
+      daysRemaining,
+      burnSource,
+      status,
+    };
+  };
+
+  return {
+    water: buildTank(
+      'water',
+      cfg.waterCapacityMl,
+      cfg.waterRefilledAtMs,
+      waterRate,
+      params.waterTankOk,
+    ),
+    fert: buildTank(
+      'fert',
+      cfg.fertCapacityMl,
+      cfg.fertRefilledAtMs,
+      fertRate,
+      params.fertTankOk,
+    ),
+  };
+}
+
+export function formatDaysRemaining(days: number | null): string {
+  if (days === null || !Number.isFinite(days)) return '—';
+  if (days <= 0) return '0 d';
+  if (days < 1) return '< 1 d';
+  if (days < 10) return `~${days.toFixed(1).replace(/\.0$/, '')} d`;
+  return `~${Math.round(days)} d`;
+}
+
+export function formatRelativeAge(tsMs: number, nowMs = Date.now()): string {
+  if (!tsMs || tsMs <= 0) return 'Not logged';
+  const diffMs = Math.max(0, nowMs - tsMs);
+  if (diffMs < 60_000) return 'just now';
+  const mins = Math.floor(diffMs / 60_000);
+  if (mins < 60) return `${mins}m ago`;
+  const hrs = Math.floor(mins / 60);
+  if (hrs < 24) return `${hrs}h ago`;
+  const days = Math.floor(hrs / 24);
+  return `${days}d ago`;
+}
+
+export function evaluateCalibrationDelta(
+  target: 'soilDry' | 'soilWet',
+  liveRaw: number,
+  calDry: number,
+  calWet: number,
+): {
+  resultingDry: number;
+  resultingWet: number;
+  delta: number;
+  valid: boolean;
+} {
+  const resultingDry = target === 'soilDry' ? liveRaw : calDry;
+  const resultingWet = target === 'soilWet' ? liveRaw : calWet;
+  const delta = resultingDry - resultingWet;
+  return {
+    resultingDry,
+    resultingWet,
+    delta,
+    valid: delta >= 300,
+  };
+}
+
+export const EDITABLE_SETTING_KEYS: readonly EditableSettingKey[] = [
+  'tempOpenC',
+  'tempCloseC',
+  'humOpenPct',
+  'humClosePct',
+  'soilDryPct',
+  'waterSeconds',
+  'fertSeconds',
+  'fertEveryHours',
+  'growMode',
+  'growBright',
+  'growOnBelowPct',
+  'growStartHour',
+  'growEndHour',
+  'growColor',
+];
+
+export const SETTING_DISPLAY_LABELS: Record<EditableSettingKey, string> = {
+  tempOpenC: 'Open lid above (temp)',
+  tempCloseC: 'Close lid below (temp)',
+  humOpenPct: 'Open lid above (humidity)',
+  humClosePct: 'Close lid below (humidity)',
+  soilDryPct: 'Water when soil below',
+  waterSeconds: 'Watering cycle',
+  fertSeconds: 'Fertiliser dose',
+  fertEveryHours: 'Fertiliser interval',
+  growMode: 'Grow light mode',
+  growBright: 'Grow light brightness',
+  growOnBelowPct: 'Auto light threshold',
+  growStartHour: 'Grow light active from',
+  growEndHour: 'Grow light until',
+  growColor: 'Grow light spectrum',
+};
+
+export function formatSettingValue(
+  key: EditableSettingKey,
+  value: number,
+  tempUnit: TempUnit,
+): string {
+  switch (key) {
+    case 'tempOpenC':
+    case 'tempCloseC':
+      return tempUnit === 'F'
+        ? `${Math.round(cToF(value))} °F`
+        : `${Math.round(value)} °C`;
+    case 'humOpenPct':
+    case 'humClosePct':
+    case 'soilDryPct':
+    case 'growBright':
+    case 'growOnBelowPct':
+      return `${Math.round(value)} %`;
+    case 'waterSeconds':
+    case 'fertSeconds':
+      return `${Math.round(value)} s`;
+    case 'fertEveryHours': {
+      const days = Math.max(1, Math.round(value / 24));
+      return `${days} ${days === 1 ? 'day' : 'days'}`;
+    }
+    case 'growMode':
+      return value === 0 ? 'Off' : value === 2 ? 'Always on' : 'Auto';
+    case 'growColor':
+      return value === 0
+        ? 'Pink grow'
+        : value === 1
+          ? 'Daylight'
+          : 'Warm white';
+    case 'growStartHour':
+    case 'growEndHour':
+      return `${String(Math.max(0, Math.min(23, Math.round(value)))).padStart(2, '0')}:00`;
+  }
+}
+
+export function formatSettingDelta(
+  key: EditableSettingKey,
+  currentVal: number,
+  proposedVal: number,
+  tempUnit: TempUnit,
+): string {
+  if (
+    key === 'growMode' ||
+    key === 'growColor' ||
+    key === 'growStartHour' ||
+    key === 'growEndHour'
+  ) {
+    return '';
+  }
+
+  if (key === 'tempOpenC' || key === 'tempCloseC') {
+    const curDisplay = tempUnit === 'F' ? Math.round(cToF(currentVal)) : Math.round(currentVal);
+    const propDisplay = tempUnit === 'F' ? Math.round(cToF(proposedVal)) : Math.round(proposedVal);
+    const diff = propDisplay - curDisplay;
+    if (diff === 0) return '';
+    return `${diff > 0 ? '+' : '−'}${Math.abs(diff)} °${tempUnit}`;
+  }
+
+  if (key === 'fertEveryHours') {
+    const curDays = Math.max(1, Math.round(currentVal / 24));
+    const propDays = Math.max(1, Math.round(proposedVal / 24));
+    const diff = propDays - curDays;
+    if (diff === 0) return '';
+    return `${diff > 0 ? '+' : '−'}${Math.abs(diff)} d`;
+  }
+
+  const diff = Math.round(proposedVal) - Math.round(currentVal);
+  if (diff === 0) return '';
+  const unit = key === 'waterSeconds' || key === 'fertSeconds' ? ' s' : ' %';
+  return `${diff > 0 ? '+' : '−'}${Math.abs(diff)}${unit}`;
+}
+
+export function sanitizeSettingsPatch(
+  raw: unknown,
+  maxPumpSeconds = 15,
+): SettingsPatch {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return {};
+  }
+  const source = raw as Record<string, unknown>;
+  const safeMaxPump = Math.max(1, Math.min(15, Math.round(maxPumpSeconds || 15)));
+  const cleaned: SettingsPatch = {};
+
+  for (const key of EDITABLE_SETTING_KEYS) {
+    const val = source[key];
+    if (typeof val !== 'number' || !Number.isFinite(val)) continue;
+    const clamped = clampSettingValue(key, val, safeMaxPump);
+    cleaned[key] =
+      key === 'fertEveryHours'
+        ? Math.max(24, Math.min(1440, Math.round(clamped / 24) * 24))
+        : clamped;
+  }
+  return cleaned;
+}
+
+export function prepareSetpointProposal(params: {
+  rawPatch: SettingsPatch;
+  currentSettings: Settings;
+  tempUnit: TempUnit;
+  maxPumpSeconds?: number;
+}): PreparedSetpointProposal {
+  const { currentSettings, tempUnit } = params;
+  const maxPump = params.maxPumpSeconds ?? currentSettings.maxPumpSeconds ?? 15;
+  const clamped = sanitizeSettingsPatch(params.rawPatch, maxPump);
+  let autoAdjustedHysteresis = false;
+
+  // Auto-pair single-sided hysteresis proposals when unambiguous so one-click Apply succeeds safely
+  const hasTempOpen = clamped.tempOpenC !== undefined;
+  const hasTempClose = clamped.tempCloseC !== undefined;
+  if (hasTempOpen && !hasTempClose && clamped.tempOpenC! <= currentSettings.tempCloseC) {
+    clamped.tempCloseC = clampSettingValue(
+      'tempCloseC',
+      clamped.tempOpenC! - 2,
+      maxPump,
+    );
+    autoAdjustedHysteresis = true;
+  } else if (
+    !hasTempOpen &&
+    hasTempClose &&
+    clamped.tempCloseC! >= currentSettings.tempOpenC
+  ) {
+    clamped.tempOpenC = clampSettingValue(
+      'tempOpenC',
+      clamped.tempCloseC! + 2,
+      maxPump,
+    );
+    autoAdjustedHysteresis = true;
+  }
+
+  const hasHumOpen = clamped.humOpenPct !== undefined;
+  const hasHumClose = clamped.humClosePct !== undefined;
+  if (
+    hasHumOpen &&
+    !hasHumClose &&
+    clamped.humOpenPct! - currentSettings.humClosePct < 5
+  ) {
+    clamped.humClosePct = clampSettingValue(
+      'humClosePct',
+      clamped.humOpenPct! - 8,
+      maxPump,
+    );
+    autoAdjustedHysteresis = true;
+  } else if (
+    !hasHumOpen &&
+    hasHumClose &&
+    currentSettings.humOpenPct - clamped.humClosePct! < 5
+  ) {
+    clamped.humOpenPct = clampSettingValue(
+      'humOpenPct',
+      clamped.humClosePct! + 8,
+      maxPump,
+    );
+    autoAdjustedHysteresis = true;
+  }
+
+  const proposed: SettingsPatch = {};
+  const previous: SettingsPatch = {};
+  const rows: SetpointDiffRow[] = [];
+
+  for (const key of EDITABLE_SETTING_KEYS) {
+    const nextVal = clamped[key];
+    if (nextVal === undefined) continue;
+    const curVal = currentSettings[key];
+    if (nextVal === curVal) continue;
+    proposed[key] = nextVal;
+    previous[key] = curVal;
+    rows.push({
+      key,
+      label: SETTING_DISPLAY_LABELS[key],
+      currentValue: curVal,
+      proposedValue: nextVal,
+      currentFormatted: formatSettingValue(key, curVal, tempUnit),
+      proposedFormatted: formatSettingValue(key, nextVal, tempUnit),
+      deltaFormatted: formatSettingDelta(key, curVal, nextVal, tempUnit),
+    });
+  }
+
+  const merged: Settings = { ...currentSettings, ...proposed };
+  const validationErrors = validateSettings(merged);
+
+  return {
+    proposed,
+    previous,
+    rows,
+    validationErrors,
+    isValid: rows.length > 0 && validationErrors.length === 0,
+    autoAdjustedHysteresis,
+  };
+}
+
+export function summarizeProposalRationale(cleanText: string): string {
+  const plain = cleanText
+    .replace(/[*_`#>-]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!plain) return 'Amy setpoint recommendation';
+  const sentenceMatch = plain.match(/^(.{15,240}?[.!?])(?:\s|$)/);
+  const candidate = sentenceMatch ? sentenceMatch[1] : plain;
+  return candidate.length > 260 ? `${candidate.slice(0, 257).trimEnd()}...` : candidate;
+}
+
+
+

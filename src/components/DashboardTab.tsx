@@ -1,11 +1,9 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
-  AlertTriangle,
   ArrowRight,
-  Cpu,
+  ChevronDown,
   Droplets,
-  MessageCircle,
-  SlidersHorizontal,
+  HeartPulse,
   Sprout,
   Sun,
   Thermometer,
@@ -14,21 +12,28 @@ import {
 import type {
   CommandPayload,
   ConnectionStatus,
+  ReservoirEstimates,
   Settings,
   StageProfile,
   Telemetry,
   TempUnit,
 } from '../types/greenhouse';
 import {
+  computeHealthScore,
+  formatDaysRemaining,
   formatLightLabel,
   formatSoilLabel,
   formatTempRange,
   formatTempValue,
   formatTimeAgoSeconds,
   formatUptime,
+  formatVolumeMl,
 } from '../utils/greenhouseRules';
 import { ChamberReplicaSvg } from './ChamberReplicaSvg';
-import { StageProfilesCard } from './StageProfilesCard';
+import {
+  HoldActionButton,
+  type ActivePumpRunState,
+} from './HoldActionButton';
 
 interface DashboardTabProps {
   telemetry: Telemetry | null;
@@ -38,15 +43,18 @@ interface DashboardTabProps {
   tempUnit: TempUnit;
   onToggleTempUnit: () => void;
   activeStage: StageProfile | null;
-  customStages: StageProfile[];
   isViewer?: boolean;
-  onApplyStage: (stage: StageProfile, cmd: CommandPayload) => void;
-  onSaveCustomStage: (name: string) => void;
-  onDeleteCustomStage: (id: string) => void;
+  pumpHoldToConfirm?: boolean;
   onSendCommand: (cmd: CommandPayload) => void;
   pumpCooldownUntilMs: number;
-  onNavigateTab: (tab: 'controls') => void;
-  onOpenAmy: () => void;
+  activePumpRuns?: {
+    water: ActivePumpRunState | null;
+    fert: ActivePumpRunState | null;
+  };
+  effectiveLidState?: 'open' | 'closed';
+  reservoirEstimates?: ReservoirEstimates;
+  onNavigateTab: (tab: 'controls' | 'analytics') => void;
+  onOpenDiagnostics: () => void;
 }
 
 export function DashboardTab({
@@ -57,17 +65,18 @@ export function DashboardTab({
   tempUnit,
   onToggleTempUnit,
   activeStage,
-  customStages,
   isViewer = false,
-  onApplyStage,
-  onSaveCustomStage,
-  onDeleteCustomStage,
+  pumpHoldToConfirm = true,
   onSendCommand,
   pumpCooldownUntilMs,
+  activePumpRuns,
+  effectiveLidState,
+  reservoirEstimates,
   onNavigateTab,
-  onOpenAmy,
+  onOpenDiagnostics,
 }: DashboardTabProps) {
   const [nowMs, setNowMs] = useState(() => Date.now());
+  const [controllerDetailsOpen, setControllerDetailsOpen] = useState(false);
   const [confirmPump, setConfirmPump] = useState<{
     type: 'water' | 'fert';
     seconds: number;
@@ -82,13 +91,25 @@ export function DashboardTab({
     status === 'offline' ||
     status === 'connecting' ||
     status === 'not-configured';
+  const isOnlineOrDemo = status === 'online' || status === 'demo';
   const controlsDisabled = isOffline || isViewer;
   const pumpCoolingDown = nowMs < pumpCooldownUntilMs;
+
+  const health = useMemo(
+    () =>
+      computeHealthScore({
+        telemetry,
+        settings,
+        isOnlineOrDemo,
+        activeStage,
+      }),
+    [telemetry, settings, isOnlineOrDemo, activeStage],
+  );
 
   const waterTankEmpty = telemetry?.waterTank === false;
   const fertTankEmpty = telemetry?.fertTank === false;
 
-  const lidOpen = telemetry?.lid === 'open';
+  const lidOpen = (effectiveLidState ?? telemetry?.lid) === 'open';
   const mode = telemetry?.mode ?? 'auto';
   const lightVal = telemetry?.light ?? 0;
   const soilVal = telemetry?.soil ?? 0;
@@ -112,109 +133,119 @@ export function DashboardTab({
     onSendCommand({ cmd: 'lid', state: lidOpen ? 'close' : 'open' });
   };
 
-  // Status evaluation for telemetry stat cards
+  // Status evaluation for telemetry ledger
   const tempMinC = activeStage ? activeStage.tempMin : settings.tempCloseC;
   const tempMaxC = activeStage ? activeStage.tempMax : settings.tempOpenC;
-  const tempBadge = (() => {
+  const tempStatus = (() => {
     if (!telemetry || telemetry.temp === null) {
-      return { text: 'No data', tone: 'amber' as const };
+      return { text: 'No signal', tone: 'muted' as const };
     }
-    if (telemetry.temp > tempMaxC) return { text: 'Hot', tone: 'amber' as const };
-    if (telemetry.temp < tempMinC) return { text: 'Cool', tone: 'amber' as const };
-    return { text: 'In Spec', tone: 'green' as const };
+    if (telemetry.temp > tempMaxC) return { text: '● Above target', tone: 'warn' as const };
+    if (telemetry.temp < tempMinC) return { text: '● Below target', tone: 'warn' as const };
+    return { text: '● In spec', tone: 'ok' as const };
   })();
 
   const humMin = activeStage ? activeStage.humMin : settings.humClosePct;
   const humMax = activeStage ? activeStage.humMax : settings.humOpenPct;
-  const humBadge = (() => {
+  const humStatus = (() => {
     if (!telemetry || telemetry.hum === null) {
-      return { text: 'No data', tone: 'amber' as const };
+      return { text: 'No signal', tone: 'muted' as const };
     }
-    if (telemetry.hum > humMax) return { text: 'High', tone: 'amber' as const };
-    if (telemetry.hum < humMin) return { text: 'Low', tone: 'amber' as const };
-    return { text: 'Optimal', tone: 'green' as const };
+    if (telemetry.hum > humMax) return { text: '● High', tone: 'warn' as const };
+    if (telemetry.hum < humMin) return { text: '● Low', tone: 'warn' as const };
+    return { text: '● Optimal', tone: 'ok' as const };
   })();
 
   const soilLabel = telemetry
     ? formatSoilLabel(telemetry.soil, telemetry.soilOk, settings.soilDryPct)
-    : 'No data';
-  const soilTone: 'red' | 'green' | 'blue' | 'amber' = !telemetry || !telemetry.soilOk
-    ? 'amber'
-    : soilLabel === 'Dry (Water)'
-      ? 'red'
-      : soilLabel === 'Wet'
-        ? 'blue'
-        : 'green';
+    : 'No signal';
+  const soilStatus: { text: string; tone: 'ok' | 'warn' | 'danger' | 'muted' } =
+    !telemetry || !telemetry.soilOk
+      ? { text: 'No signal', tone: 'muted' }
+      : soilLabel === 'Dry (Water)'
+        ? { text: '● Dry — water', tone: 'danger' }
+        : soilLabel === 'Wet'
+          ? { text: '● Hydrated', tone: 'ok' }
+          : { text: '● Optimal', tone: 'ok' };
 
-  const lightLabel = telemetry ? formatLightLabel(telemetry.light) : 'No data';
-  const lightTone: 'green' | 'amber' | 'slate' = !telemetry
-    ? 'amber'
-    : lightLabel === 'Nominal'
-      ? 'green'
-      : lightLabel === 'Bright'
-        ? 'amber'
-        : 'slate';
+  const lightLabel = telemetry ? formatLightLabel(telemetry.light) : 'No signal';
+  const lightStatus: { text: string; tone: 'ok' | 'warn' | 'muted' } =
+    !telemetry
+      ? { text: 'No signal', tone: 'muted' }
+      : lightLabel === 'Nominal'
+        ? { text: '● Nominal', tone: 'ok' }
+        : lightLabel === 'Bright'
+          ? { text: '● Bright', tone: 'warn' }
+          : { text: lightLabel, tone: 'muted' };
 
-  const pillToneClass = {
-    green:
-      'bg-emerald-500/15 text-emerald-700 dark:text-[#34d399] border-emerald-500/30',
-    amber:
-      'bg-amber-500/15 text-amber-700 dark:text-[#f59e0b] border-amber-500/30',
-    red: 'bg-rose-500/15 text-rose-700 dark:text-[#f87171] border-rose-500/30',
-    blue: 'bg-sky-500/15 text-sky-700 dark:text-[#38bdf8] border-sky-500/30',
-    slate:
-      'bg-slate-200/70 text-slate-700 dark:bg-[#1e2334] dark:text-[#8d95a8] border-slate-300 dark:border-[#2e354d]',
+  const statusToneClass = {
+    ok: 'text-[#2E5A3C] dark:text-[#7E9E87]',
+    warn: 'text-[#9A5B25] dark:text-[#C99053]',
+    danger: 'text-[#9E332B] dark:text-[#D4726A]',
+    muted: 'text-[#686D66] dark:text-[#8F948C]',
   };
 
-  const vpdBadge = (() => {
+  const vpdStatus = (() => {
     if (!telemetry || telemetry.vpd === null) return null;
-    if (telemetry.vpd < 0.4) return { text: 'Low', tone: 'amber' as const };
+    if (telemetry.vpd < 0.4) return { text: 'Low', tone: 'warn' as const };
     if (telemetry.vpd >= 0.8 && telemetry.vpd <= 1.2) {
-      return { text: 'Ideal', tone: 'green' as const };
+      return { text: 'Ideal', tone: 'ok' as const };
     }
-    if (telemetry.vpd > 1.6) return { text: 'High', tone: 'amber' as const };
-    return { text: 'OK', tone: 'slate' as const };
+    if (telemetry.vpd > 1.6) return { text: 'High', tone: 'warn' as const };
+    return { text: 'Balanced', tone: 'muted' as const };
   })();
 
-  const rssiVal = telemetry?.rssi;
-  const rssiStrong = typeof rssiVal === 'number' && rssiVal >= -65;
+  const activeProfileName = activeStage ? activeStage.name : 'Custom';
+  const targetTempSummary = formatTempRange(tempMinC, tempMaxC, tempUnit);
+  const targetHumSummary = `${humMin}–${humMax}% RH`;
 
   return (
-    <div className="space-y-5">
-      <StageProfilesCard
-        settings={settings}
-        activeStage={activeStage}
-        customStages={customStages}
-        tempUnit={tempUnit}
-        isOffline={isOffline}
-        isViewer={isViewer}
-        onApplyStage={onApplyStage}
-        onSaveCustomStage={onSaveCustomStage}
-        onDeleteCustomStage={onDeleteCustomStage}
-      />
+    <div className="space-y-6">
+      {/* Compact single-line editorial status bar (replaces 4-card Stage Profiles on Dashboard) */}
+      <div className="border-b border-[#DCD8CE] dark:border-[#2B2F2B] pb-3.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+        <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[#686D66] dark:text-[#8F948C]">
+          <span>
+            Active Profile:{' '}
+            <strong className="font-medium text-[#1C1F1C] dark:text-[#EAE6DF]">
+              {activeProfileName}
+            </strong>
+          </span>
+          <span aria-hidden="true">·</span>
+          <span className="font-mono text-[#1C1F1C] dark:text-[#EAE6DF] tabular-nums">
+            Target {targetTempSummary} · {targetHumSummary} · Soil &lt;{' '}
+            {settings.soilDryPct}%
+          </span>
+        </div>
 
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
-        {/* Left column */}
-        <div className="lg:col-span-5 space-y-5">
-          {/* Greenhouse Chamber Replica card */}
-          <section className="rounded-[18px] border border-slate-200 dark:border-[#232838] bg-white dark:bg-[#12151f] p-4 sm:p-5 shadow-sm">
-            <div className="flex flex-wrap items-center justify-between gap-2 mb-3.5">
-              <h2 className="font-semibold text-sm sm:text-base text-slate-900 dark:text-[#f3f5f9]">
-                Greenhouse Chamber Replica
+        <button
+          type="button"
+          onClick={() => onNavigateTab('controls')}
+          className="inline-flex items-center gap-1 text-xs font-medium text-[#2A4734] dark:text-[#7E9E87] hover:underline cursor-pointer whitespace-nowrap"
+        >
+          <span>Edit on Controls</span>
+          <ArrowRight className="w-3.5 h-3.5" />
+        </button>
+      </div>
+
+      {/* Main editorial 2-column grid (stays side-by-side at md / 150%+ zoom) */}
+      <div className="grid grid-cols-1 md:grid-cols-12 gap-5 lg:gap-8 items-start">
+        {/* Greenhouse Chamber */}
+        <section className="md:col-span-5 md:col-start-1 md:row-start-1">
+            <div className="flex flex-wrap items-baseline justify-between gap-2 mb-3">
+              <h2 className="font-serif-editorial text-2xl font-medium text-[#1C1F1C] dark:text-[#EAE6DF]">
+                Greenhouse Chamber
               </h2>
-              <div className="flex items-center gap-1.5">
-                <span className="font-mono text-[11px] px-2 py-0.5 rounded-md border border-slate-200 dark:border-[#232838] bg-slate-50 dark:bg-[#181c29] text-slate-700 dark:text-[#f3f5f9] tabular-nums">
-                  Servo Vent: {lidOpen ? '90°' : '0°'}
+              <div className="flex items-center gap-2 text-xs text-[#686D66] dark:text-[#8F948C]">
+                <span className="font-mono tabular-nums">
+                  Vent {lidOpen ? '90°' : '0°'}
                 </span>
+                <span aria-hidden="true">·</span>
                 {telemetry?.fault && telemetry.fault !== 'none' ? (
-                  <span className="inline-flex items-center gap-1.5 font-mono text-[11px] font-semibold px-2 py-0.5 rounded-md border border-rose-500/45 bg-rose-500/20 text-rose-700 dark:text-[#f87171]">
-                    <span className="w-1.5 h-1.5 rounded-full bg-[#f87171] animate-pulse" />
-                    LOCKED
+                  <span className="font-medium text-[#9E332B] dark:text-[#D4726A]">
+                    ● Locked
                   </span>
                 ) : (
-                  <span className="font-mono text-[11px] px-2 py-0.5 rounded-md border border-slate-200 dark:border-[#232838] bg-slate-50 dark:bg-[#181c29] text-slate-700 dark:text-[#8d95a8]">
-                    {mode === 'auto' ? 'Auto mode' : 'Manual mode'}
-                  </span>
+                  <span>{mode === 'auto' ? 'Auto mode' : 'Manual mode'}</span>
                 )}
               </div>
             </div>
@@ -225,52 +256,65 @@ export function DashboardTab({
               soilOk={telemetry ? soilOk : true}
               soilDryPct={settings.soilDryPct}
               lid={lidOpen ? 'open' : 'closed'}
-              water={Boolean(telemetry?.water)}
-              fert={Boolean(telemetry?.fert)}
+              lidAngleDeg={lidOpen ? 90 : 0}
+              water={Boolean(telemetry?.water || activePumpRuns?.water)}
+              fert={Boolean(telemetry?.fert || activePumpRuns?.fert)}
+              grow={Boolean(telemetry?.grow)}
             />
 
-            <div className="mt-3.5 grid grid-cols-3 gap-2">
-              <button
-                type="button"
+            {/* Quick actuator controls */}
+            <div className="mt-3 grid grid-cols-3 gap-1.5 sm:gap-2">
+              <HoldActionButton
+                holdEnabled={pumpHoldToConfirm}
                 disabled={controlsDisabled || pumpCoolingDown || waterTankEmpty}
+                activeRun={activePumpRuns?.water ?? null}
+                runningLabelPrefix="Water"
                 title={
                   isViewer
                     ? 'View only. Ask the owner for control access.'
                     : waterTankEmpty
                       ? 'Water tank empty'
-                      : undefined
+                      : pumpHoldToConfirm
+                        ? 'Hold 0.8 s to run water pump'
+                        : 'Run water pump'
                 }
-                onClick={() => handleQuickPump('water')}
-                className={`min-h-[44px] px-2.5 rounded-xl border font-medium text-xs inline-flex items-center justify-center gap-1.5 transition-all cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
+                holdingLabel="Hold..."
+                onConfirm={() => handleQuickPump('water')}
+                className={`min-h-[40px] px-1.5 sm:px-2.5 rounded-md border text-xs font-medium inline-flex items-center justify-center gap-1 sm:gap-1.5 whitespace-nowrap transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
                   telemetry?.water
-                    ? 'bg-[#0f172a] text-white border-[#0f172a] dark:bg-[#eef1f5] dark:text-[#0a0c14] dark:border-[#eef1f5]'
-                    : 'bg-slate-50 dark:bg-[#181c29] text-slate-800 dark:text-[#f3f5f9] border-slate-200 dark:border-[#232838] hover:border-slate-300 dark:hover:border-[#39425a]'
+                    ? 'bg-[#2A4734] text-[#F6F4EF] border-[#2A4734] dark:bg-[#7E9E87] dark:text-[#141614] dark:border-[#7E9E87]'
+                    : 'bg-[#EFECE6] dark:bg-[#1C1F1C] text-[#1C1F1C] dark:text-[#EAE6DF] border-[#DCD8CE] dark:border-[#2B2F2B] hover:border-[#2A4734] dark:hover:border-[#7E9E87]'
                 }`}
               >
-                <Droplets className="w-3.5 h-3.5 text-sky-500 dark:text-[#38bdf8]" />
+                <Droplets className="w-3.5 h-3.5 opacity-75 shrink-0" />
                 <span>Water</span>
-              </button>
+              </HoldActionButton>
 
-              <button
-                type="button"
+              <HoldActionButton
+                holdEnabled={pumpHoldToConfirm}
                 disabled={controlsDisabled || pumpCoolingDown || fertTankEmpty}
+                activeRun={activePumpRuns?.fert ?? null}
+                runningLabelPrefix="Fert"
                 title={
                   isViewer
                     ? 'View only. Ask the owner for control access.'
                     : fertTankEmpty
                       ? 'Fertiliser tank empty'
-                      : undefined
+                      : pumpHoldToConfirm
+                        ? 'Hold 0.8 s to dose fertiliser'
+                        : 'Dose fertiliser'
                 }
-                onClick={() => handleQuickPump('fert')}
-                className={`min-h-[44px] px-2.5 rounded-xl border font-medium text-xs inline-flex items-center justify-center gap-1.5 transition-all cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
+                holdingLabel="Hold..."
+                onConfirm={() => handleQuickPump('fert')}
+                className={`min-h-[40px] px-1.5 sm:px-2.5 rounded-md border text-xs font-medium inline-flex items-center justify-center gap-1 sm:gap-1.5 whitespace-nowrap transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
                   telemetry?.fert
-                    ? 'bg-[#0f172a] text-white border-[#0f172a] dark:bg-[#eef1f5] dark:text-[#0a0c14] dark:border-[#eef1f5]'
-                    : 'bg-slate-50 dark:bg-[#181c29] text-slate-800 dark:text-[#f3f5f9] border-slate-200 dark:border-[#232838] hover:border-slate-300 dark:hover:border-[#39425a]'
+                    ? 'bg-[#2A4734] text-[#F6F4EF] border-[#2A4734] dark:bg-[#7E9E87] dark:text-[#141614] dark:border-[#7E9E87]'
+                    : 'bg-[#EFECE6] dark:bg-[#1C1F1C] text-[#1C1F1C] dark:text-[#EAE6DF] border-[#DCD8CE] dark:border-[#2B2F2B] hover:border-[#2A4734] dark:hover:border-[#7E9E87]'
                 }`}
               >
-                <Sprout className="w-3.5 h-3.5 text-amber-500 dark:text-[#f59e0b]" />
-                <span>Fertilizer</span>
-              </button>
+                <Sprout className="w-3.5 h-3.5 opacity-75 shrink-0" />
+                <span>Fertiliser</span>
+              </HoldActionButton>
 
               <button
                 type="button"
@@ -281,443 +325,415 @@ export function DashboardTab({
                     : undefined
                 }
                 onClick={handleQuickLid}
-                className={`min-h-[44px] px-2.5 rounded-xl border font-medium text-xs inline-flex items-center justify-center gap-1.5 transition-all cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
+                className={`min-h-[40px] px-1.5 sm:px-2.5 rounded-md border text-xs font-medium inline-flex items-center justify-center gap-1 sm:gap-1.5 whitespace-nowrap transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
                   lidOpen
-                    ? 'bg-[#0f172a] text-white border-[#0f172a] dark:bg-[#eef1f5] dark:text-[#0a0c14] dark:border-[#eef1f5]'
-                    : 'bg-slate-50 dark:bg-[#181c29] text-slate-800 dark:text-[#f3f5f9] border-slate-200 dark:border-[#232838] hover:border-slate-300 dark:hover:border-[#39425a]'
+                    ? 'bg-[#2A4734] text-[#F6F4EF] border-[#2A4734] dark:bg-[#7E9E87] dark:text-[#141614] dark:border-[#7E9E87]'
+                    : 'bg-[#EFECE6] dark:bg-[#1C1F1C] text-[#1C1F1C] dark:text-[#EAE6DF] border-[#DCD8CE] dark:border-[#2B2F2B] hover:border-[#2A4734] dark:hover:border-[#7E9E87]'
                 }`}
               >
-                <Wind className="w-3.5 h-3.5" />
-                <span>{lidOpen ? 'Lid: 90°' : 'Lid: 0°'}</span>
+                <Wind className="w-3.5 h-3.5 opacity-75 shrink-0" />
+                <span className="font-mono tabular-nums">
+                  {lidOpen ? 'Lid 90°' : 'Lid 0°'}
+                </span>
               </button>
             </div>
 
+            {pumpHoldToConfirm && !controlsDisabled && (
+              <p className="mt-2 text-[11px] text-[#686D66] dark:text-[#8F948C]">
+                Hold Water or Fertiliser for 0.8 s to trigger a manual pulse.
+              </p>
+            )}
+
             {isViewer ? (
-              <p className="mt-2.5 text-[11px] font-mono text-amber-600 dark:text-[#f59e0b]">
+              <p className="mt-2 text-xs text-[#9A5B25] dark:text-[#C99053]">
                 View only. Ask the owner for control access.
               </p>
             ) : isOffline ? (
-              <p className="mt-2.5 text-[11px] font-mono text-amber-600 dark:text-[#f59e0b]">
-                Device is offline — quick controls disabled.
+              <p className="mt-2 text-xs text-[#9A5B25] dark:text-[#C99053]">
+                ● Offline — manual controls paused until the ESP32 reconnects.
               </p>
-            ) : (waterTankEmpty || fertTankEmpty) ? (
-              <p className="mt-2.5 text-[11px] font-mono text-rose-600 dark:text-[#f87171]">
+            ) : waterTankEmpty || fertTankEmpty ? (
+              <p className="mt-2 text-xs text-[#9E332B] dark:text-[#D4726A]">
                 {waterTankEmpty && fertTankEmpty
-                  ? 'Water tank empty · Fertiliser tank empty'
+                  ? '● Water and fertiliser reservoirs are empty.'
                   : waterTankEmpty
-                    ? 'Water tank empty — Water button disabled'
-                    : 'Fertiliser tank empty — Fertilizer button disabled'}
+                    ? '● Water reservoir empty — watering disabled.'
+                    : '● Fertiliser reservoir empty — dosing disabled.'}
               </p>
             ) : null}
           </section>
 
-          {/* ESP32 Controller & Network card */}
-          <section className="rounded-[18px] border border-slate-200 dark:border-[#232838] bg-white dark:bg-[#12151f] p-4 sm:p-5 shadow-sm">
-            <div className="flex flex-wrap items-center justify-between gap-2 mb-3.5">
-              <div className="flex items-center gap-2">
-                <Cpu className="w-4 h-4 text-slate-500 dark:text-[#8d95a8]" />
-                <h2 className="font-semibold text-sm text-slate-900 dark:text-[#f3f5f9]">
-                  ESP32 Controller &amp; Network
-                </h2>
-              </div>
-              <div className="flex items-center gap-2 font-mono text-[11px]">
-                <span
-                  className={`inline-flex items-center gap-1.5 ${
-                    isOffline
-                      ? 'text-rose-600 dark:text-[#f87171]'
-                      : 'text-emerald-600 dark:text-[#34d399]'
-                  }`}
-                >
-                  <span
-                    className={`w-1.5 h-1.5 rounded-full ${
-                      isOffline ? 'bg-[#f87171]' : 'bg-[#34d399]'
-                    }`}
-                  />
-                  {status === 'connecting'
-                    ? 'Connecting'
-                    : isOffline
-                      ? 'Offline'
-                      : 'Bus Active'}
-                </span>
-                <span className="text-slate-400 dark:text-[#8d95a8] tabular-nums">
-                  Last update: {formatTimeAgoSeconds(lastUpdatedMs, nowMs)}
-                </span>
-              </div>
+        {/* Collapsible ESP32 Controller details (hidden by default so Dashboard stays calm) */}
+        <section className="md:col-span-5 md:col-start-1 md:row-start-2 border-t border-[#DCD8CE] dark:border-[#2B2F2B] pt-4 order-3 md:order-none">
+          <button
+            type="button"
+            aria-expanded={controllerDetailsOpen}
+            onClick={() => setControllerDetailsOpen((prev) => !prev)}
+            className="w-full flex items-center justify-between gap-3 py-1 text-left cursor-pointer group"
+          >
+            <div className="flex items-center gap-2 text-xs min-w-0">
+              <span
+                className={`font-medium shrink-0 ${
+                  isOffline
+                    ? 'text-[#9A5B25] dark:text-[#C99053]'
+                    : 'text-[#2E5A3C] dark:text-[#7E9E87]'
+                }`}
+              >
+                ●{' '}
+                {status === 'connecting'
+                  ? 'Connecting'
+                  : isOffline
+                    ? 'Offline'
+                    : 'Synced'}
+              </span>
+              <span aria-hidden="true" className="text-[#8F948C]">
+                ·
+              </span>
+              <span className="font-mono text-[11px] text-[#686D66] dark:text-[#8F948C] tabular-nums truncate">
+                {formatTimeAgoSeconds(lastUpdatedMs, nowMs)}
+              </span>
             </div>
 
-            <div className="grid grid-cols-2 gap-2.5">
-              <div className="rounded-[12px] border border-slate-200 dark:border-[#232838] bg-slate-50 dark:bg-[#181c29] p-3">
-                <div className="font-mono text-[10px] uppercase tracking-wider text-slate-500 dark:text-[#8d95a8]">
-                  Device ID
-                </div>
-                <div className="mt-1 font-mono text-xs font-semibold text-slate-900 dark:text-[#f3f5f9] truncate">
+            <span className="inline-flex items-center gap-1 text-xs font-medium text-[#686D66] dark:text-[#8F948C] group-hover:text-[#1C1F1C] dark:group-hover:text-[#EAE6DF] whitespace-nowrap shrink-0">
+              <span>Controller details</span>
+              <ChevronDown
+                className={`w-3.5 h-3.5 transition-transform duration-200 ${
+                  controllerDetailsOpen ? 'rotate-180' : ''
+                }`}
+              />
+            </span>
+          </button>
+
+          {controllerDetailsOpen && (
+            <dl className="mt-3 divide-y divide-[#DCD8CE] dark:divide-[#2B2F2B] border-t border-[#DCD8CE] dark:border-[#2B2F2B] text-xs">
+              <div className="py-2 flex items-center justify-between gap-4">
+                <dt className="text-[#686D66] dark:text-[#8F948C]">Device ID</dt>
+                <dd className="font-mono text-[#1C1F1C] dark:text-[#EAE6DF] truncate">
                   {isOffline || !telemetry ? '--' : telemetry.id}
-                </div>
+                </dd>
               </div>
-
-              <div className="rounded-[12px] border border-slate-200 dark:border-[#232838] bg-slate-50 dark:bg-[#181c29] p-3">
-                <div className="font-mono text-[10px] uppercase tracking-wider text-slate-500 dark:text-[#8d95a8]">
-                  IP Address
-                </div>
-                <div className="mt-1 font-mono text-xs font-semibold text-slate-900 dark:text-[#f3f5f9] tabular-nums">
+              <div className="py-2 flex items-center justify-between gap-4">
+                <dt className="text-[#686D66] dark:text-[#8F948C]">IP address</dt>
+                <dd className="font-mono text-[#1C1F1C] dark:text-[#EAE6DF] tabular-nums">
                   {isOffline || !telemetry ? '--' : telemetry.ip}
-                </div>
+                </dd>
               </div>
-
-              <div className="rounded-[12px] border border-slate-200 dark:border-[#232838] bg-slate-50 dark:bg-[#181c29] p-3">
-                <div className="font-mono text-[10px] uppercase tracking-wider text-slate-500 dark:text-[#8d95a8]">
-                  Firmware
-                </div>
-                <div className="mt-1 font-mono text-xs font-semibold text-slate-900 dark:text-[#f3f5f9] tabular-nums">
+              <div className="py-2 flex items-center justify-between gap-4">
+                <dt className="text-[#686D66] dark:text-[#8F948C]">Firmware</dt>
+                <dd className="font-mono text-[#1C1F1C] dark:text-[#EAE6DF] tabular-nums">
                   {isOffline || !telemetry || telemetry.fw === '--'
                     ? '--'
                     : `v${telemetry.fw.replace(/^v/i, '')}`}
-                </div>
+                </dd>
               </div>
-
-              <div className="rounded-[12px] border border-slate-200 dark:border-[#232838] bg-slate-50 dark:bg-[#181c29] p-3">
-                <div className="font-mono text-[10px] uppercase tracking-wider text-slate-500 dark:text-[#8d95a8]">
-                  Signal (RSSI)
-                </div>
-                <div
-                  className={`mt-1 font-mono text-xs font-semibold tabular-nums ${
-                    isOffline || !telemetry
-                      ? 'text-slate-900 dark:text-[#f3f5f9]'
-                      : rssiStrong
-                        ? 'text-emerald-600 dark:text-[#34d399]'
-                        : 'text-amber-600 dark:text-[#f59e0b]'
-                  }`}
-                >
+              <div className="py-2 flex items-center justify-between gap-4">
+                <dt className="text-[#686D66] dark:text-[#8F948C]">Wi-Fi signal</dt>
+                <dd className="font-mono text-[#1C1F1C] dark:text-[#EAE6DF] tabular-nums">
                   {isOffline || !telemetry ? '--' : `${telemetry.rssi} dBm`}
-                </div>
+                </dd>
               </div>
-            </div>
+              {telemetry && !isOffline && (
+                <>
+                  <div className="py-2 flex items-center justify-between gap-4">
+                    <dt className="text-[#686D66] dark:text-[#8F948C]">Uptime</dt>
+                    <dd className="font-mono text-[#1C1F1C] dark:text-[#EAE6DF] tabular-nums">
+                      {formatUptime(telemetry.uptime)}
+                    </dd>
+                  </div>
+                  <div className="py-2 flex items-center justify-between gap-4">
+                    <dt className="text-[#686D66] dark:text-[#8F948C]">Soil probe raw</dt>
+                    <dd className="font-mono text-[#1C1F1C] dark:text-[#EAE6DF] tabular-nums">
+                      {telemetry.soilRaw} ADC
+                    </dd>
+                  </div>
+                </>
+              )}
+            </dl>
+          )}
+        </section>
 
-            {telemetry && !isOffline && (
-              <div className="mt-2.5 flex items-center justify-between text-[11px] font-mono text-slate-500 dark:text-[#8d95a8]">
-                <span>Controller uptime</span>
-                <span className="tabular-nums">{formatUptime(telemetry.uptime)}</span>
-              </div>
-            )}
-          </section>
-        </div>
-
-        {/* Right column */}
-        <div className="lg:col-span-7 space-y-5">
-          <section className="rounded-[18px] border border-slate-200 dark:border-[#232838] bg-white dark:bg-[#12151f] p-4 sm:p-5 shadow-sm">
-            <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
+        {/* Right column: Single Flattened Telemetry Ledger + Editorial Shortcuts */}
+        <div className="md:col-span-7 md:col-start-6 md:row-start-1 md:row-span-2 space-y-6 lg:space-y-8 order-2 md:order-none">
+          <section>
+            <div className="flex flex-wrap items-baseline justify-between gap-3 mb-3">
               <div>
-                <h2 className="font-mono text-xs sm:text-[13px] font-semibold uppercase tracking-[0.08em] text-slate-900 dark:text-[#f3f5f9]">
-                  LIVE ENVIRONMENTAL TELEMETRY
+                <h2 className="font-serif-editorial text-2xl font-medium text-[#1C1F1C] dark:text-[#EAE6DF]">
+                  Chamber Telemetry
                 </h2>
-                <p className="text-xs text-slate-500 dark:text-[#8d95a8] mt-0.5">
-                  Calibrated ESP32 Bus
+                <p className="text-xs text-[#686D66] dark:text-[#8F948C] mt-0.5">
+                  Live calibrated sensor readings from the ESP32 bus
                 </p>
               </div>
               <button
                 type="button"
                 onClick={onToggleTempUnit}
-                className="min-h-[38px] px-3.5 rounded-xl font-mono text-xs font-semibold cursor-pointer transition-colors bg-[#0f172a] text-white hover:bg-slate-800 dark:bg-[#eef1f5] dark:text-[#0a0c14] dark:hover:bg-white focus:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400"
+                className="min-h-[34px] px-3 rounded-md border border-[#DCD8CE] dark:border-[#2B2F2B] bg-[#EFECE6] dark:bg-[#1C1F1C] hover:border-[#2A4734] dark:hover:border-[#7E9E87] font-mono text-xs text-[#1C1F1C] dark:text-[#EAE6DF] transition-colors cursor-pointer"
               >
-                {tempUnit === 'C' ? 'Switch to °F' : 'Switch to °C'}
+                {tempUnit === 'C' ? 'Display °F' : 'Display °C'}
               </button>
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
-              {/* AIR TEMP */}
-              <div className="rounded-[14px] border border-slate-200 dark:border-[#232838] bg-slate-50 dark:bg-[#181c29] p-4 flex flex-col justify-between">
-                <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-2">
-                    <Thermometer className="w-4 h-4 text-rose-500 dark:text-[#f87171]" />
-                    <span className="font-mono text-[11px] uppercase tracking-wider text-slate-600 dark:text-[#8d95a8]">
-                      AIR TEMP
+            {/* Single flattened ledger container divided only by 1px hairline rules */}
+            <div className="rounded-md border border-[#DCD8CE] dark:border-[#2B2F2B] bg-[#F6F4EF] dark:bg-[#141614] overflow-hidden">
+              {/* Primary 2x2 metrics */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 divide-y sm:divide-y-0 border-b border-[#DCD8CE] dark:border-[#2B2F2B]">
+                {/* Air Temp */}
+                <div className="p-4 lg:p-6 sm:border-r sm:border-b border-[#DCD8CE] dark:border-[#2B2F2B] flex flex-col justify-between">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 text-xs text-[#686D66] dark:text-[#8F948C]">
+                      <Thermometer className="w-4 h-4 text-[#5C615B] dark:text-[#8F948C]" />
+                      <span>Air Temperature</span>
+                    </div>
+                    <span className={`text-xs font-medium ${statusToneClass[tempStatus.tone]}`}>
+                      {tempStatus.text}
                     </span>
                   </div>
-                  <span
-                    className={`font-mono text-[11px] px-2 py-0.5 rounded-md border ${pillToneClass[tempBadge.tone]}`}
-                  >
-                    {tempBadge.text}
-                  </span>
+                  <div className="my-3.5 lg:my-5 flex items-baseline gap-1.5">
+                    <span className="font-mono text-2xl sm:text-3xl lg:text-4xl font-medium tracking-tight text-[#1C1F1C] dark:text-[#EAE6DF] tabular-nums">
+                      {telemetry && telemetry.temp !== null
+                        ? formatTempValue(telemetry.temp, tempUnit, 1)
+                        : '--'}
+                    </span>
+                    <span className="font-mono text-sm text-[#686D66] dark:text-[#8F948C]">
+                      °{tempUnit}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between text-xs text-[#686D66] dark:text-[#8F948C]">
+                    <span>Target range</span>
+                    <span className="font-mono text-[#1C1F1C] dark:text-[#EAE6DF] tabular-nums">
+                      {formatTempRange(tempMinC, tempMaxC, tempUnit)}
+                    </span>
+                  </div>
                 </div>
-                <div className="my-4 flex items-baseline gap-1.5">
-                  <span className="text-3xl sm:text-4xl font-bold tracking-tight text-slate-900 dark:text-[#f3f5f9] tabular-nums">
-                    {telemetry && telemetry.temp !== null
-                      ? formatTempValue(telemetry.temp, tempUnit, 1)
-                      : '--'}
-                  </span>
-                  <span className="font-mono text-sm text-slate-500 dark:text-[#8d95a8]">
-                    °{tempUnit}
-                  </span>
+
+                {/* Humidity */}
+                <div className="p-4 lg:p-6 sm:border-b border-[#DCD8CE] dark:border-[#2B2F2B] flex flex-col justify-between">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 text-xs text-[#686D66] dark:text-[#8F948C]">
+                      <Droplets className="w-4 h-4 text-[#5C615B] dark:text-[#8F948C]" />
+                      <span>Relative Humidity</span>
+                    </div>
+                    <span className={`text-xs font-medium ${statusToneClass[humStatus.tone]}`}>
+                      {humStatus.text}
+                    </span>
+                  </div>
+                  <div className="my-3.5 lg:my-5 flex items-baseline gap-1.5">
+                    <span className="font-mono text-2xl sm:text-3xl lg:text-4xl font-medium tracking-tight text-[#1C1F1C] dark:text-[#EAE6DF] tabular-nums">
+                      {telemetry && telemetry.hum !== null
+                        ? Math.round(telemetry.hum)
+                        : '--'}
+                    </span>
+                    <span className="font-mono text-sm text-[#686D66] dark:text-[#8F948C]">
+                      % RH
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between text-xs text-[#686D66] dark:text-[#8F948C]">
+                    <span>Target range</span>
+                    <span className="font-mono text-[#1C1F1C] dark:text-[#EAE6DF] tabular-nums">
+                      {humMin}–{humMax} %
+                    </span>
+                  </div>
                 </div>
-                <div className="pt-2.5 border-t border-slate-200 dark:border-[#232838] flex items-center justify-between text-xs">
-                  <span className="text-slate-500 dark:text-[#8d95a8]">
-                    Target Range
-                  </span>
-                  <span className="font-mono font-medium text-slate-800 dark:text-[#f3f5f9] tabular-nums">
-                    {formatTempRange(tempMinC, tempMaxC, tempUnit)}
-                  </span>
+
+                {/* Soil Moisture */}
+                <div className="p-4 lg:p-6 sm:border-r border-[#DCD8CE] dark:border-[#2B2F2B] flex flex-col justify-between">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 text-xs text-[#686D66] dark:text-[#8F948C]">
+                      <Sprout className="w-4 h-4 text-[#5C615B] dark:text-[#8F948C]" />
+                      <span>Soil Moisture</span>
+                    </div>
+                    <span className={`text-xs font-medium ${statusToneClass[soilStatus.tone]}`}>
+                      {soilStatus.text}
+                    </span>
+                  </div>
+                  <div className="my-3.5 lg:my-5 flex items-baseline gap-1.5">
+                    <span className="font-mono text-2xl sm:text-3xl lg:text-4xl font-medium tracking-tight text-[#1C1F1C] dark:text-[#EAE6DF] tabular-nums">
+                      {telemetry && telemetry.soilOk ? telemetry.soil : '--'}
+                    </span>
+                    <span className="font-mono text-sm text-[#686D66] dark:text-[#8F948C]">
+                      % VWC
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between text-xs text-[#686D66] dark:text-[#8F948C]">
+                    <span>Irrigation trigger</span>
+                    <span className="font-mono text-[#1C1F1C] dark:text-[#EAE6DF] tabular-nums">
+                      &lt; {settings.soilDryPct}%
+                    </span>
+                  </div>
+                </div>
+
+                {/* Light Level */}
+                <div className="p-4 lg:p-6 flex flex-col justify-between">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 text-xs text-[#686D66] dark:text-[#8F948C]">
+                      <Sun className="w-4 h-4 text-[#5C615B] dark:text-[#8F948C]" />
+                      <span>Ambient Light</span>
+                    </div>
+                    <span className={`text-xs font-medium ${statusToneClass[lightStatus.tone]}`}>
+                      {lightStatus.text}
+                    </span>
+                  </div>
+                  <div className="my-3.5 lg:my-5 flex items-baseline gap-1.5">
+                    <span className="font-mono text-2xl sm:text-3xl lg:text-4xl font-medium tracking-tight text-[#1C1F1C] dark:text-[#EAE6DF] tabular-nums">
+                      {telemetry ? telemetry.light : '--'}
+                    </span>
+                    <span className="font-mono text-sm text-[#686D66] dark:text-[#8F948C]">
+                      %
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between text-xs text-[#686D66] dark:text-[#8F948C]">
+                    <span>Sensor</span>
+                    <span className="text-[#1C1F1C] dark:text-[#EAE6DF]">
+                      Photoresistor (LDR)
+                    </span>
+                  </div>
                 </div>
               </div>
 
-              {/* HUMIDITY */}
-              <div className="rounded-[14px] border border-slate-200 dark:border-[#232838] bg-slate-50 dark:bg-[#181c29] p-4 flex flex-col justify-between">
-                <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-2">
-                    <Droplets className="w-4 h-4 text-sky-500 dark:text-[#38bdf8]" />
-                    <span className="font-mono text-[11px] uppercase tracking-wider text-slate-600 dark:text-[#8d95a8]">
-                      HUMIDITY
-                    </span>
+              {/* Secondary hairline-divided telemetry strip: VPD, Water Tank, Fert Tank, Grow Light */}
+              <div className="grid grid-cols-2 lg:grid-cols-4 divide-y lg:divide-y-0 sm:divide-x divide-[#DCD8CE] dark:divide-[#2B2F2B] bg-[#EFECE6]/55 dark:bg-[#1C1F1C]/65">
+                {/* VPD */}
+                <div className="px-4 py-3.5">
+                  <div className="text-[11px] text-[#686D66] dark:text-[#8F948C]">
+                    Vapour Pressure Deficit
                   </div>
-                  <span
-                    className={`font-mono text-[11px] px-2 py-0.5 rounded-md border ${pillToneClass[humBadge.tone]}`}
-                  >
-                    {humBadge.text}
-                  </span>
-                </div>
-                <div className="my-4 flex items-baseline gap-1.5">
-                  <span className="text-3xl sm:text-4xl font-bold tracking-tight text-slate-900 dark:text-[#f3f5f9] tabular-nums">
-                    {telemetry && telemetry.hum !== null
-                      ? Math.round(telemetry.hum)
-                      : '--'}
-                  </span>
-                  <span className="font-mono text-sm text-slate-500 dark:text-[#8d95a8]">
-                    % RH
-                  </span>
-                </div>
-                <div className="pt-2.5 border-t border-slate-200 dark:border-[#232838] flex items-center justify-between text-xs">
-                  <span className="text-slate-500 dark:text-[#8d95a8]">
-                    Target Range
-                  </span>
-                  <span className="font-mono font-medium text-slate-800 dark:text-[#f3f5f9] tabular-nums">
-                    {humMin}-{humMax} %
-                  </span>
-                </div>
-              </div>
-
-              {/* SOIL MOISTURE */}
-              <div className="rounded-[14px] border border-slate-200 dark:border-[#232838] bg-slate-50 dark:bg-[#181c29] p-4 flex flex-col justify-between">
-                <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-2">
-                    <Sprout className="w-4 h-4 text-emerald-500 dark:text-[#4ade80]" />
-                    <span className="font-mono text-[11px] uppercase tracking-wider text-slate-600 dark:text-[#8d95a8]">
-                      SOIL MOISTURE
+                  <div className="mt-1 flex items-baseline justify-between gap-2">
+                    <span className="font-mono text-sm font-medium text-[#1C1F1C] dark:text-[#EAE6DF] tabular-nums">
+                      {telemetry && telemetry.vpd !== null
+                        ? `${telemetry.vpd.toFixed(2)} kPa`
+                        : '--'}
                     </span>
-                  </div>
-                  <span
-                    className={`inline-flex items-center gap-1 font-mono text-[11px] px-2 py-0.5 rounded-md border ${pillToneClass[soilTone]}`}
-                  >
-                    {soilLabel === 'Dry (Water)' && (
-                      <AlertTriangle className="w-3 h-3" />
+                    {vpdStatus && (
+                      <span className={`text-[11px] font-medium ${statusToneClass[vpdStatus.tone]}`}>
+                        {vpdStatus.text}
+                      </span>
                     )}
-                    {!telemetry || !telemetry.soilOk ? 'No data' : soilLabel}
-                  </span>
-                </div>
-                <div className="my-4 flex items-baseline gap-1.5">
-                  <span className="text-3xl sm:text-4xl font-bold tracking-tight text-slate-900 dark:text-[#f3f5f9] tabular-nums">
-                    {telemetry && telemetry.soilOk ? telemetry.soil : '--'}
-                  </span>
-                  <span className="font-mono text-sm text-slate-500 dark:text-[#8d95a8]">
-                    % VWC
-                  </span>
-                </div>
-                <div className="pt-2.5 border-t border-slate-200 dark:border-[#232838] flex items-center justify-between text-xs">
-                  <span className="text-slate-500 dark:text-[#8d95a8]">
-                    Threshold
-                  </span>
-                  <span className="font-mono font-medium text-slate-800 dark:text-[#f3f5f9] tabular-nums">
-                    Pump &lt; {settings.soilDryPct}%
-                  </span>
-                </div>
-              </div>
-
-              {/* LIGHT LEVEL */}
-              <div className="rounded-[14px] border border-slate-200 dark:border-[#232838] bg-slate-50 dark:bg-[#181c29] p-4 flex flex-col justify-between">
-                <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-2">
-                    <Sun className="w-4 h-4 text-yellow-500 dark:text-[#facc15]" />
-                    <span className="font-mono text-[11px] uppercase tracking-wider text-slate-600 dark:text-[#8d95a8]">
-                      LIGHT LEVEL
-                    </span>
                   </div>
-                  <span
-                    className={`font-mono text-[11px] px-2 py-0.5 rounded-md border ${pillToneClass[lightTone]}`}
-                  >
-                    {lightLabel}
-                  </span>
                 </div>
-                <div className="my-4 flex items-baseline gap-1.5">
-                  <span className="text-3xl sm:text-4xl font-bold tracking-tight text-slate-900 dark:text-[#f3f5f9] tabular-nums">
-                    {telemetry ? telemetry.light : '--'}
-                  </span>
-                  <span className="font-mono text-sm text-slate-500 dark:text-[#8d95a8]">
-                    % light
-                  </span>
-                </div>
-                <div className="pt-2.5 border-t border-slate-200 dark:border-[#232838] flex items-center justify-between text-xs">
-                  <span className="text-slate-500 dark:text-[#8d95a8]">
-                    Sensor
-                  </span>
-                  <span className="font-mono font-medium text-slate-800 dark:text-[#f3f5f9]">
-                    Photoresistor (LDR)
-                  </span>
-                </div>
-              </div>
-            </div>
 
-            {/* Extra readout row (v3.3.1): VPD, WATER TANK, FERT TANK, GROW LIGHT */}
-            <div className="mt-3.5 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
-              {/* VPD */}
-              <div className="rounded-[12px] border border-slate-200 dark:border-[#232838] bg-slate-50 dark:bg-[#181c29] px-3 py-2.5 flex flex-col justify-between gap-1.5">
-                <div className="flex items-center justify-between gap-1">
-                  <span className="font-mono text-[10px] uppercase tracking-wider text-slate-500 dark:text-[#8d95a8]">
-                    VPD
-                  </span>
-                  {vpdBadge && (
-                    <span
-                      className={`font-mono text-[10px] px-1.5 py-0.5 rounded border leading-none ${pillToneClass[vpdBadge.tone]}`}
-                    >
-                      {vpdBadge.text}
-                    </span>
+                {/* Water Tank */}
+                <button
+                  type="button"
+                  onClick={() => onNavigateTab('analytics')}
+                  className="px-4 py-3.5 text-left hover:bg-[#EFECE6] dark:hover:bg-[#1C1F1C] transition-colors cursor-pointer"
+                >
+                  <div className="text-[11px] text-[#686D66] dark:text-[#8F948C]">
+                    Water Reservoir
+                  </div>
+                  <div className="mt-1 text-sm font-medium">
+                    {!telemetry ? (
+                      <span className="font-mono text-[#686D66] dark:text-[#8F948C]">--</span>
+                    ) : !telemetry.waterTank ? (
+                      <span className="text-[#9E332B] dark:text-[#D4726A]">
+                        ● Empty (sensor)
+                      </span>
+                    ) : reservoirEstimates?.water.status === 'low' ? (
+                      <span className="text-[#9A5B25] dark:text-[#C99053]">● Low</span>
+                    ) : reservoirEstimates?.water.status === 'empty-estimate' ? (
+                      <span className="text-[#9E332B] dark:text-[#D4726A]">● Refill due</span>
+                    ) : (
+                      <span className="text-[#2E5A3C] dark:text-[#7E9E87]">● Ready</span>
+                    )}
+                  </div>
+                  {telemetry && telemetry.waterTank && reservoirEstimates && (
+                    <div className="mt-0.5 font-mono text-[11px] text-[#686D66] dark:text-[#8F948C] tabular-nums">
+                      {formatVolumeMl(reservoirEstimates.water.remainingMl)}
+                      {reservoirEstimates.water.daysRemaining !== null
+                        ? ` · ${formatDaysRemaining(reservoirEstimates.water.daysRemaining)}`
+                        : ''}
+                    </div>
                   )}
-                </div>
-                <div className="font-mono text-sm font-semibold text-slate-900 dark:text-[#f3f5f9] tabular-nums">
-                  {telemetry && telemetry.vpd !== null
-                    ? `${telemetry.vpd.toFixed(2)} kPa`
-                    : '--'}
-                </div>
-              </div>
+                </button>
 
-              {/* WATER TANK */}
-              <div className="rounded-[12px] border border-slate-200 dark:border-[#232838] bg-slate-50 dark:bg-[#181c29] px-3 py-2.5 flex flex-col justify-between gap-1.5">
-                <span className="font-mono text-[10px] uppercase tracking-wider text-slate-500 dark:text-[#8d95a8]">
-                  WATER TANK
-                </span>
-                <div>
-                  {!telemetry ? (
-                    <span className="font-mono text-sm font-semibold text-slate-900 dark:text-[#f3f5f9]">
-                      --
-                    </span>
-                  ) : telemetry.waterTank ? (
-                    <span
-                      className={`inline-flex items-center gap-1.5 font-mono text-xs font-semibold px-2 py-0.5 rounded-md border ${pillToneClass.green}`}
-                    >
-                      OK
-                    </span>
-                  ) : (
-                    <span
-                      className={`inline-flex items-center gap-1.5 font-mono text-xs font-semibold px-2 py-0.5 rounded-md border ${pillToneClass.red}`}
-                    >
-                      <span className="w-1.5 h-1.5 rounded-full bg-[#f87171] animate-pulse" />
-                      EMPTY
-                    </span>
+                {/* Fert Tank */}
+                <button
+                  type="button"
+                  onClick={() => onNavigateTab('analytics')}
+                  className="px-4 py-3.5 text-left hover:bg-[#EFECE6] dark:hover:bg-[#1C1F1C] transition-colors cursor-pointer"
+                >
+                  <div className="text-[11px] text-[#686D66] dark:text-[#8F948C]">
+                    Fertiliser Reservoir
+                  </div>
+                  <div className="mt-1 text-sm font-medium">
+                    {!telemetry ? (
+                      <span className="font-mono text-[#686D66] dark:text-[#8F948C]">--</span>
+                    ) : !telemetry.fertTank ? (
+                      <span className="text-[#9E332B] dark:text-[#D4726A]">
+                        ● Empty (sensor)
+                      </span>
+                    ) : reservoirEstimates?.fert.status === 'low' ? (
+                      <span className="text-[#9A5B25] dark:text-[#C99053]">● Low</span>
+                    ) : reservoirEstimates?.fert.status === 'empty-estimate' ? (
+                      <span className="text-[#9E332B] dark:text-[#D4726A]">● Refill due</span>
+                    ) : (
+                      <span className="text-[#2E5A3C] dark:text-[#7E9E87]">● Ready</span>
+                    )}
+                  </div>
+                  {telemetry && telemetry.fertTank && reservoirEstimates && (
+                    <div className="mt-0.5 font-mono text-[11px] text-[#686D66] dark:text-[#8F948C] tabular-nums">
+                      {formatVolumeMl(reservoirEstimates.fert.remainingMl)}
+                      {reservoirEstimates.fert.daysRemaining !== null
+                        ? ` · ${formatDaysRemaining(reservoirEstimates.fert.daysRemaining)}`
+                        : ''}
+                    </div>
                   )}
-                </div>
-              </div>
+                </button>
 
-              {/* FERT TANK */}
-              <div className="rounded-[12px] border border-slate-200 dark:border-[#232838] bg-slate-50 dark:bg-[#181c29] px-3 py-2.5 flex flex-col justify-between gap-1.5">
-                <span className="font-mono text-[10px] uppercase tracking-wider text-slate-500 dark:text-[#8d95a8]">
-                  FERT TANK
-                </span>
-                <div>
-                  {!telemetry ? (
-                    <span className="font-mono text-sm font-semibold text-slate-900 dark:text-[#f3f5f9]">
-                      --
-                    </span>
-                  ) : telemetry.fertTank ? (
-                    <span
-                      className={`inline-flex items-center gap-1.5 font-mono text-xs font-semibold px-2 py-0.5 rounded-md border ${pillToneClass.green}`}
-                    >
-                      OK
-                    </span>
-                  ) : (
-                    <span
-                      className={`inline-flex items-center gap-1.5 font-mono text-xs font-semibold px-2 py-0.5 rounded-md border ${pillToneClass.red}`}
-                    >
-                      <span className="w-1.5 h-1.5 rounded-full bg-[#f87171] animate-pulse" />
-                      EMPTY
-                    </span>
-                  )}
-                </div>
-              </div>
-
-              {/* GROW LIGHT */}
-              <div className="rounded-[12px] border border-slate-200 dark:border-[#232838] bg-slate-50 dark:bg-[#181c29] px-3 py-2.5 flex flex-col justify-between gap-1.5">
-                <span className="font-mono text-[10px] uppercase tracking-wider text-slate-500 dark:text-[#8d95a8]">
-                  GROW LIGHT
-                </span>
-                <div>
-                  {!telemetry ? (
-                    <span className="font-mono text-sm font-semibold text-slate-900 dark:text-[#f3f5f9]">
-                      --
-                    </span>
-                  ) : telemetry.grow ? (
-                    <span
-                      className={`inline-flex items-center gap-1.5 font-mono text-xs font-semibold px-2 py-0.5 rounded-md border ${pillToneClass.amber}`}
-                    >
-                      <span className="w-1.5 h-1.5 rounded-full bg-[#f59e0b]" />
-                      ON
-                    </span>
-                  ) : (
-                    <span
-                      className={`inline-flex items-center gap-1.5 font-mono text-xs font-semibold px-2 py-0.5 rounded-md border ${pillToneClass.slate}`}
-                    >
-                      OFF
-                    </span>
-                  )}
+                {/* Grow Light */}
+                <div className="px-4 py-3.5">
+                  <div className="text-[11px] text-[#686D66] dark:text-[#8F948C]">
+                    Grow Light
+                  </div>
+                  <div className="mt-1 text-sm font-medium">
+                    {!telemetry ? (
+                      <span className="font-mono text-[#686D66] dark:text-[#8F948C]">--</span>
+                    ) : telemetry.grow ? (
+                      <span className="text-[#9A5B25] dark:text-[#C99053]">● Active</span>
+                    ) : (
+                      <span className="text-[#686D66] dark:text-[#8F948C]">Off</span>
+                    )}
+                  </div>
                 </div>
               </div>
             </div>
           </section>
 
-          {/* Bottom two shortcut cards */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
-            <button
-              type="button"
-              onClick={() => onNavigateTab('controls')}
-              className="group text-left rounded-[16px] border border-slate-200 dark:border-[#232838] bg-white dark:bg-[#12151f] hover:border-slate-300 dark:hover:border-[#39425a] p-4 transition-all cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400"
-            >
-              <div className="flex items-center justify-between mb-2">
-                <span className="font-mono text-[10px] uppercase tracking-[0.08em] text-slate-500 dark:text-[#8d95a8]">
-                  ACTUATORS
-                </span>
-                <SlidersHorizontal className="w-4 h-4 text-slate-400 group-hover:text-slate-900 dark:group-hover:text-[#f3f5f9]" />
-              </div>
-              <div className="flex items-center justify-between">
-                <div>
-                  <div className="font-semibold text-sm text-slate-900 dark:text-[#f3f5f9]">
-                    Climate Controls
-                  </div>
-                  <p className="text-xs text-slate-500 dark:text-[#8d95a8] mt-0.5">
-                    Irrigation, lid &amp; nutrient dosing
-                  </p>
-                </div>
-                <ArrowRight className="w-4 h-4 text-slate-400 group-hover:translate-x-0.5 transition-transform" />
-              </div>
-            </button>
+          {/* Compact Plant Health summary row opening the slide-over Diagnostics sheet */}
+          <div className="border-t border-[#DCD8CE] dark:border-[#2B2F2B] pt-4 flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5 text-xs min-w-0">
+              <HeartPulse className="w-4 h-4 text-[#5C615B] dark:text-[#8F948C] shrink-0" />
+              <span className="text-[#686D66] dark:text-[#8F948C]">
+                Plant Health
+              </span>
+              <span className="font-mono font-medium text-[#1C1F1C] dark:text-[#EAE6DF] tabular-nums">
+                {health.score}/100
+              </span>
+              <span aria-hidden="true" className="text-[#8F948C]">
+                ·
+              </span>
+              <span
+                className={`font-medium ${
+                  health.label === 'Critical' || health.score < 40
+                    ? 'text-[#9E332B] dark:text-[#D4726A]'
+                    : health.score >= 65
+                      ? 'text-[#2E5A3C] dark:text-[#7E9E87]'
+                      : 'text-[#9A5B25] dark:text-[#C99053]'
+                }`}
+              >
+                {health.label}
+                {health.issues.length > 0
+                  ? ` (${health.issues.length} ${health.issues.length === 1 ? 'issue' : 'issues'})`
+                  : ''}
+              </span>
+            </div>
 
             <button
               type="button"
-              onClick={onOpenAmy}
-              className="group text-left rounded-[16px] border border-slate-200 dark:border-[#232838] bg-white dark:bg-[#12151f] hover:border-slate-300 dark:hover:border-[#39425a] p-4 transition-all cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400"
+              onClick={onOpenDiagnostics}
+              className="inline-flex items-center gap-1 text-xs font-medium text-[#2A4734] dark:text-[#7E9E87] hover:underline cursor-pointer whitespace-nowrap"
             >
-              <div className="flex items-center justify-between mb-2">
-                <span className="font-mono text-[10px] uppercase tracking-[0.08em] text-slate-500 dark:text-[#8d95a8]">
-                  LIVE ADVISOR
-                </span>
-                <MessageCircle className="w-4 h-4 text-emerald-500 dark:text-[#34d399]" />
-              </div>
-              <div className="flex items-center justify-between">
-                <div>
-                  <div className="font-semibold text-sm text-slate-900 dark:text-[#f3f5f9]">
-                    Amy Agronomist
-                  </div>
-                  <p className="text-xs text-slate-500 dark:text-[#8d95a8] mt-0.5">
-                    Voice &amp; telemetry advice
-                  </p>
-                </div>
-                <ArrowRight className="w-4 h-4 text-slate-400 group-hover:translate-x-0.5 transition-transform" />
-              </div>
+              <span>Run diagnostics</span>
+              <ArrowRight className="w-3.5 h-3.5" />
             </button>
           </div>
         </div>
@@ -726,23 +742,23 @@ export function DashboardTab({
       {/* Confirmation dialog for >= 10 s pump quick action */}
       {confirmPump && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 backdrop-blur-xs p-4"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-[#1C1F1C]/45 dark:bg-black/70 backdrop-blur-[2px] p-4"
           role="dialog"
           aria-modal="true"
         >
-          <div className="w-full max-w-sm rounded-[18px] border border-slate-200 dark:border-[#232838] bg-white dark:bg-[#12151f] p-5 shadow-2xl">
-            <h3 className="text-base font-semibold text-slate-900 dark:text-[#f3f5f9]">
+          <div className="w-full max-w-sm rounded-md border border-[#DCD8CE] dark:border-[#2B2F2B] bg-[#F6F4EF] dark:bg-[#1C1F1C] p-5 shadow-xl">
+            <h3 className="font-serif-editorial text-lg font-medium text-[#1C1F1C] dark:text-[#EAE6DF]">
               Confirm {confirmPump.seconds} s pump run?
             </h3>
-            <p className="mt-1.5 text-xs text-slate-600 dark:text-[#8d95a8]">
+            <p className="mt-1.5 text-xs text-[#686D66] dark:text-[#8F948C] leading-relaxed">
               Running the {confirmPump.type === 'water' ? 'water' : 'fertiliser'}{' '}
-              pump for {confirmPump.seconds} seconds will deliver a large dose.
+              pump for {confirmPump.seconds} seconds will deliver a larger dose.
             </p>
-            <div className="mt-4 flex justify-end gap-2">
+            <div className="mt-5 flex justify-end gap-2">
               <button
                 type="button"
                 onClick={() => setConfirmPump(null)}
-                className="min-h-[44px] px-4 rounded-xl border border-slate-200 dark:border-[#232838] text-sm cursor-pointer"
+                className="min-h-[38px] px-4 rounded-md border border-[#DCD8CE] dark:border-[#2B2F2B] text-xs font-medium text-[#1C1F1C] dark:text-[#EAE6DF] hover:bg-[#EFECE6] dark:hover:bg-[#141614] cursor-pointer"
               >
                 Cancel
               </button>
@@ -755,7 +771,7 @@ export function DashboardTab({
                   });
                   setConfirmPump(null);
                 }}
-                className="min-h-[44px] px-4 rounded-xl text-sm font-semibold bg-[#0f172a] text-white dark:bg-[#eef1f5] dark:text-[#0a0c14] cursor-pointer"
+                className="min-h-[38px] px-4 rounded-md text-xs font-medium bg-[#2A4734] text-[#F6F4EF] hover:bg-[#213829] dark:bg-[#7E9E87] dark:text-[#141614] cursor-pointer"
               >
                 Run {confirmPump.seconds} s
               </button>

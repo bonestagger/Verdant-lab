@@ -61,9 +61,67 @@
       },
       "required": ["rev", "values"]
     },
+    "HistoryBackup": {
+      "title": "HistoryBackup",
+      "description": "Compacted 7-day sensor history and event log snapshot so data survives ephemeral server restarts.",
+      "type": "object",
+      "properties": {
+        "savedAt": {
+          "type": "number",
+          "description": "Unix timestamp in seconds when the snapshot was saved"
+        },
+        "settingsRev": {
+          "type": "number",
+          "description": "Settings revision at the time of backup"
+        },
+        "history": {
+          "type": "array",
+          "description": "Up to 1200 compacted sensor history points covering up to 7 days"
+        },
+        "events": {
+          "type": "array",
+          "description": "Up to 100 recent greenhouse events and alerts"
+        }
+      },
+      "required": ["savedAt", "settingsRev", "history", "events"]
+    },
+    "ReservoirConfig": {
+      "title": "ReservoirConfig",
+      "description": "Shared physical water and liquid fertiliser reservoir capacities and refill timestamps.",
+      "type": "object",
+      "properties": {
+        "waterCapacityMl": {
+          "type": "number",
+          "description": "Configured water reservoir capacity in millilitres (100 to 50000)"
+        },
+        "fertCapacityMl": {
+          "type": "number",
+          "description": "Configured liquid fertiliser reservoir capacity in millilitres (50 to 20000)"
+        },
+        "waterRefilledAtMs": {
+          "type": "number",
+          "description": "Epoch millisecond timestamp when the water reservoir was last marked refilled (0 if unset)"
+        },
+        "fertRefilledAtMs": {
+          "type": "number",
+          "description": "Epoch millisecond timestamp when the fertiliser reservoir was last marked refilled (0 if unset)"
+        },
+        "updatedAt": {
+          "type": "number",
+          "description": "Epoch millisecond timestamp of the last reservoir configuration update"
+        }
+      },
+      "required": [
+        "waterCapacityMl",
+        "fertCapacityMl",
+        "waterRefilledAtMs",
+        "fertRefilledAtMs",
+        "updatedAt"
+      ]
+    },
     "UserPreferences": {
       "title": "UserPreferences",
-      "description": "Per-user display, Amy voice, plant name, and custom stage preferences.",
+      "description": "Per-user display, Amy voice, plant name, pump flow rate, safety hold, and custom stage preferences.",
       "type": "object",
       "properties": {
         "tempUnit": {
@@ -89,12 +147,82 @@
           "type": "array",
           "description": "Up to 4 custom stage profile presets"
         },
+        "pumpFlowRates": {
+          "type": "object",
+          "description": "Calibrated pump flow rates (waterMlPerSec, fertMlPerSec) for usage estimates"
+        },
+        "pumpHoldToConfirm": {
+          "type": "boolean",
+          "description": "Require press-and-hold confirmation on manual pump buttons"
+        },
         "updatedAt": {
           "type": "string",
           "format": "date-time",
           "description": "Last preferences update timestamp"
         }
       }
+    },
+    "AmySuggestion": {
+      "title": "AmySuggestion",
+      "description": "Synced audit record of an Amy setpoint recommendation that was applied, reverted, or dismissed.",
+      "type": "object",
+      "properties": {
+        "status": {
+          "type": "string",
+          "enum": ["applied", "reverted", "dismissed"],
+          "description": "Lifecycle status of this setpoint suggestion"
+        },
+        "plantName": {
+          "type": "string",
+          "maxLength": 100,
+          "description": "Specimen name at the time the suggestion was recorded"
+        },
+        "summary": {
+          "type": "string",
+          "maxLength": 300,
+          "description": "Short rationale summary explaining why Amy suggested these setpoints"
+        },
+        "actorEmail": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 254,
+          "description": "Normalized lowercase Google email of the member who acted on the suggestion"
+        },
+        "actorName": {
+          "type": "string",
+          "maxLength": 100,
+          "description": "Display name of the member who acted on the suggestion"
+        },
+        "proposed": {
+          "type": "object",
+          "description": "Map of changed greenhouse setpoint keys to their proposed target values"
+        },
+        "previous": {
+          "type": "object",
+          "description": "Map of the same greenhouse setpoint keys to their prior values for one-click revert"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the suggestion action was recorded"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of the last status update (e.g., revert)"
+        }
+      },
+      "required": [
+        "status",
+        "plantName",
+        "summary",
+        "actorEmail",
+        "actorName",
+        "proposed",
+        "previous",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -110,9 +238,21 @@
       "schema": { "$ref": "#/entities/SettingsConfig" },
       "description": "Persisted greenhouse setpoint values and revision."
     },
+    "/config/backup": {
+      "schema": { "$ref": "#/entities/HistoryBackup" },
+      "description": "Cloud backup snapshot of sensor history and events to survive ephemeral server restarts."
+    },
+    "/config/reservoirs": {
+      "schema": { "$ref": "#/entities/ReservoirConfig" },
+      "description": "Shared physical greenhouse water and fertiliser tank capacities and refill timestamps."
+    },
     "/users/{uid}": {
       "schema": { "$ref": "#/entities/UserPreferences" },
       "description": "Private user preferences keyed by Firebase Auth UID."
+    },
+    "/amySuggestions/{suggestionId}": {
+      "schema": { "$ref": "#/entities/AmySuggestion" },
+      "description": "Shared audit trail of Amy AI setpoint recommendations with prior values for one-click revert."
     }
   }
 }

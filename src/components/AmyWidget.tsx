@@ -1,25 +1,37 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
-  CheckCircle2,
+  Check,
   Mic,
   MicOff,
   RotateCcw,
   Send,
+  SlidersHorizontal,
   Sprout,
   Volume2,
   VolumeX,
   X,
 } from 'lucide-react';
 import type {
+  AmySuggestionRecord,
   ChatMessage,
+  ConnectionStatus,
   EditableSettingKey,
   Settings,
+  SettingsPatch,
   Telemetry,
+  TempUnit,
   VoiceSettings,
 } from '../types/greenhouse';
 import {
+  EDITABLE_SETTING_KEYS,
+  SETTING_DISPLAY_LABELS,
   extractSuggestedSettings,
+  formatSettingDelta,
+  formatSettingValue,
+  getAmyThinkingStatus,
+  prepareSetpointProposal,
   sanitizeForSpeech,
+  summarizeProposalRationale,
 } from '../utils/greenhouseRules';
 import { sendAmyChat } from '../lib/apiClient';
 import { getDemoAmyReply } from '../utils/demoSimulator';
@@ -31,6 +43,8 @@ interface AmyWidgetProps {
   disabledTooltip?: string;
   isDemo?: boolean;
   isViewer?: boolean;
+  connectionStatus: ConnectionStatus;
+  tempUnit: TempUnit;
   userFirstName?: string;
   plantName: string;
   onChangePlantName: (name: string) => void;
@@ -39,16 +53,29 @@ interface AmyWidgetProps {
   settings?: Settings;
   messages: ChatMessage[];
   onChangeMessages: (updater: (prev: ChatMessage[]) => ChatMessage[]) => void;
+  suggestions: AmySuggestionRecord[];
   maxPumpSeconds: number;
   voiceSettings: VoiceSettings;
-  onApplySuggestedSettings: (
-    patch: Partial<Record<EditableSettingKey, number>>,
-  ) => void;
+  onApplyProposalNow: (params: {
+    messageId: string;
+    proposed: SettingsPatch;
+    previous: SettingsPatch;
+    summary: string;
+  }) => Promise<string | null>;
+  onReviewInControls: (patch: SettingsPatch) => void;
+  onDismissProposal: (params: {
+    messageId: string;
+    proposed: SettingsPatch;
+    previous: SettingsPatch;
+    summary: string;
+  }) => Promise<void>;
+  onRevertSuggestion: (record: AmySuggestionRecord) => Promise<void>;
   queuedPrompt: { id: number; text: string } | null;
   onConsumeQueuedPrompt: () => void;
 }
 
 type SpeechState = 'idle' | 'listening' | 'thinking' | 'speaking';
+type DrawerTab = 'chat' | 'suggestions';
 
 interface BrowserSpeechRecognition {
   lang: string;
@@ -63,36 +90,57 @@ interface BrowserSpeechRecognition {
 }
 
 const QUICK_QUESTIONS = [
+  'Recommend optimal setpoints',
   'How is my plant doing?',
   'Should I water now?',
   'Why is the lid open?',
-  'Explain my settings',
 ];
 
-const SETTING_LABELS: Record<EditableSettingKey, string> = {
-  soilDryPct: 'Water below soil',
-  waterSeconds: 'Watering time',
-  fertSeconds: 'Fertiliser dose time',
-  fertEveryHours: 'Fertiliser interval (h)',
-  tempOpenC: 'Open lid temp (°C)',
-  tempCloseC: 'Close lid temp (°C)',
-  humOpenPct: 'Open lid humidity (%)',
-  humClosePct: 'Close lid humidity (%)',
-  growMode: 'Grow light mode',
-  growBright: 'Grow light brightness (%)',
-  growOnBelowPct: 'Grow light on below (%)',
-  growStartHour: 'Grow light start hour',
-  growEndHour: 'Grow light end hour',
-  growColor: 'Grow light colour',
-};
+function formatSuggestionTime(tsMs: number): string {
+  const diffSec = Math.max(0, Math.floor((Date.now() - tsMs) / 1000));
+  if (diffSec < 60) return 'Just now';
+  if (diffSec < 3600) return `${Math.floor(diffSec / 60)}m ago`;
+  if (diffSec < 86400) return `${Math.floor(diffSec / 3600)}h ago`;
+  return new Date(tsMs).toLocaleDateString([], {
+    month: 'short',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+}
+
+function buildRecordDiffRows(record: AmySuggestionRecord, tempUnit: TempUnit) {
+  const rows: Array<{
+    key: EditableSettingKey;
+    label: string;
+    previousFormatted: string;
+    proposedFormatted: string;
+    deltaFormatted: string;
+  }> = [];
+
+  for (const key of EDITABLE_SETTING_KEYS) {
+    const proposedVal = record.proposed[key];
+    const previousVal = record.previous[key];
+    if (proposedVal === undefined || previousVal === undefined) continue;
+    rows.push({
+      key,
+      label: SETTING_DISPLAY_LABELS[key],
+      previousFormatted: formatSettingValue(key, previousVal, tempUnit),
+      proposedFormatted: formatSettingValue(key, proposedVal, tempUnit),
+      deltaFormatted: formatSettingDelta(key, previousVal, proposedVal, tempUnit),
+    });
+  }
+  return rows;
+}
 
 export function AmyWidget({
   open,
   onSetOpen,
   disabled = false,
-  disabledTooltip = 'Sign in to chat with Amy',
   isDemo = false,
   isViewer = false,
+  connectionStatus,
+  tempUnit,
   userFirstName,
   plantName,
   onChangePlantName,
@@ -101,14 +149,20 @@ export function AmyWidget({
   settings,
   messages,
   onChangeMessages,
+  suggestions,
   maxPumpSeconds,
   voiceSettings,
-  onApplySuggestedSettings,
+  onApplyProposalNow,
+  onReviewInControls,
+  onDismissProposal,
+  onRevertSuggestion,
   queuedPrompt,
   onConsumeQueuedPrompt,
 }: AmyWidgetProps) {
+  const [drawerTab, setDrawerTab] = useState<DrawerTab>('chat');
   const [input, setInput] = useState('');
   const [loading, setLoading] = useState(false);
+  const [thinkingLabel, setThinkingLabel] = useState('Amy is thinking...');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [lastFailedText, setLastFailedText] = useState<string | null>(null);
   const [voiceActive, setVoiceActive] = useState(false);
@@ -116,12 +170,19 @@ export function AmyWidget({
   const [liveCaption, setLiveCaption] = useState('');
   const [voiceNotice, setVoiceNotice] = useState<string | null>(null);
   const [muted, setMuted] = useState(false);
+  const [busyActionId, setBusyActionId] = useState<string | null>(null);
 
   const listEndRef = useRef<HTMLDivElement | null>(null);
   const recognitionRef = useRef<BrowserSpeechRecognition | null>(null);
   const voiceActiveRef = useRef(false);
   const mutedRef = useRef(false);
   const voiceSettingsRef = useRef(voiceSettings);
+
+  const isOffline =
+    !isDemo &&
+    (connectionStatus === 'offline' ||
+      connectionStatus === 'connecting' ||
+      connectionStatus === 'not-configured');
 
   useEffect(() => {
     voiceActiveRef.current = voiceActive;
@@ -136,10 +197,10 @@ export function AmyWidget({
   }, [voiceSettings]);
 
   useEffect(() => {
-    if (open) {
+    if (open && drawerTab === 'chat') {
       listEndRef.current?.scrollIntoView({ behavior: 'smooth' });
     }
-  }, [open, messages, loading, liveCaption]);
+  }, [open, drawerTab, messages, loading, liveCaption]);
 
   const stopSpeechSynthesis = useCallback(() => {
     if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
@@ -165,13 +226,22 @@ export function AmyWidget({
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && voiceActiveRef.current) {
-        stopVoiceLoop();
+      if (e.key === 'Escape') {
+        if (voiceActiveRef.current) {
+          stopVoiceLoop();
+        } else if (open) {
+          onSetOpen(false);
+        }
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => {
       window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [open, onSetOpen, stopVoiceLoop]);
+
+  useEffect(() => {
+    return () => {
       stopVoiceLoop();
     };
   }, [stopVoiceLoop]);
@@ -246,7 +316,6 @@ export function AmyWidget({
           }
           void sendMessage(spoken, true);
         } else if (voiceActiveRef.current) {
-          // Quiet pause — re-open mic cleanly
           window.setTimeout(() => {
             if (voiceActiveRef.current) startListeningOnce();
           }, 250);
@@ -315,9 +384,14 @@ export function AmyWidget({
       const trimmed = rawText.trim();
       if (!trimmed || loading) return;
 
+      setDrawerTab('chat');
       setErrorMsg(null);
       setLastFailedText(null);
       setVoiceNotice(null);
+
+      const lastExisting = messages[messages.length - 1];
+      const isRetryOfLastUser =
+        lastExisting?.role === 'user' && lastExisting.text === trimmed;
 
       const userMsg: ChatMessage = {
         id: `u-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
@@ -326,9 +400,14 @@ export function AmyWidget({
         tsMs: Date.now(),
       };
 
-      const nextHistory = [...messages, userMsg].slice(-10);
-      onChangeMessages(() => nextHistory);
+      const nextHistory = isRetryOfLastUser
+        ? messages.slice(-10)
+        : [...messages, userMsg].slice(-10);
+      if (!isRetryOfLastUser) {
+        onChangeMessages(() => nextHistory);
+      }
       setInput('');
+      setThinkingLabel(getAmyThinkingStatus(trimmed));
       setLoading(true);
       setSpeechState('thinking');
 
@@ -402,9 +481,10 @@ export function AmyWidget({
     ],
   );
 
-  // Handle queued prompts (e.g. from Health Scanner "Ask Amy" button)
+  // Handle queued prompts (e.g. from Plant Health or Controls "Ask Amy to tune setpoints")
   useEffect(() => {
     if (queuedPrompt) {
+      setDrawerTab('chat');
       onSetOpen(true);
       void sendMessage(queuedPrompt.text, false);
       onConsumeQueuedPrompt();
@@ -424,7 +504,6 @@ export function AmyWidget({
       webkitSpeechRecognition?: new () => BrowserSpeechRecognition;
     };
     const SpeechRec = win.SpeechRecognition || win.webkitSpeechRecognition;
-    onSetOpen(true);
     if (!SpeechRec) {
       setVoiceNotice(
         'Voice chat works best in Chrome or Edge. You can still type to Amy.',
@@ -438,425 +517,643 @@ export function AmyWidget({
     startListeningOnce();
   };
 
-  const handleAvatarClick = () => {
-    if (disabled) return;
-    if (speechState === 'speaking') {
-      stopSpeechSynthesis();
-      setSpeechState('idle');
-      return;
-    }
-    onSetOpen(!open);
-  };
-
-  const statusDotClass = disabled
-    ? 'bg-slate-400'
-    : speechState === 'thinking'
-      ? 'bg-[#f59e0b]'
-      : speechState === 'listening' || speechState === 'speaking'
-        ? 'bg-[#38bdf8]'
-        : 'bg-[#34d399]';
+  if (!open || disabled) return null;
 
   const statusText =
     speechState === 'listening'
-      ? 'Listening...'
+      ? '● Listening'
       : speechState === 'thinking'
-        ? 'Thinking...'
+        ? '● Thinking'
         : speechState === 'speaking'
-          ? 'Speaking...'
-          : 'Ready';
+          ? '● Speaking'
+          : '● Ready';
+
+  const statusTone =
+    speechState === 'thinking'
+      ? 'text-[#9A5B25] dark:text-[#C99053]'
+      : 'text-[#2E5A3C] dark:text-[#7E9E87]';
 
   const greetingPrefix =
     userFirstName && userFirstName.toLowerCase() !== 'demo'
-      ? `Hi ${userFirstName}!`
-      : 'Hi!';
+      ? `Hello ${userFirstName}.`
+      : 'Hello.';
+
+  const suggestionById = new Map(suggestions.map((s) => [s.id, s]));
 
   return (
-    <div className="fixed right-4 bottom-20 md:bottom-5 z-[70] flex flex-col items-end">
-      {/* Expandable Chat Panel */}
-      {open && !disabled && (
-        <section
-          aria-label="Amy Agronomist chat"
-          className="mb-3 w-[calc(100vw-2rem)] sm:w-[380px] max-h-[70vh] rounded-[18px] border border-slate-200 dark:border-[#232838] bg-white dark:bg-[#12151f] shadow-2xl flex flex-col overflow-hidden"
-        >
-          {/* Panel header */}
-          <div className="px-4 py-3 border-b border-slate-200 dark:border-[#232838] bg-slate-50 dark:bg-[#181c29] flex items-center justify-between gap-2">
-            <div className="flex items-center gap-2.5 min-w-0">
-              <div className="h-8 w-8 rounded-full bg-[#eef1f5] border border-slate-300 flex items-center justify-center shrink-0">
-                <AmyFaceSvg speaking={speechState === 'speaking'} size="sm" />
-              </div>
-              <div className="min-w-0">
-                <div className="font-semibold text-sm text-slate-900 dark:text-[#f3f5f9] truncate">
-                  Amy · Agronomist
-                </div>
-                <div className="flex items-center gap-1.5 font-mono text-[10px] text-slate-500 dark:text-[#8d95a8]">
-                  <span className={`w-1.5 h-1.5 rounded-full ${statusDotClass}`} />
-                  <span>{statusText}</span>
-                </div>
-              </div>
-            </div>
-
-            <div className="flex items-center gap-1">
-              <button
-                type="button"
-                aria-label={muted ? 'Unmute Amy spoken replies' : 'Mute Amy spoken replies'}
-                onClick={() => {
-                  const next = !muted;
-                  setMuted(next);
-                  if (next) stopSpeechSynthesis();
-                }}
-                className="min-w-[36px] min-h-[36px] rounded-lg flex items-center justify-center text-slate-500 hover:text-slate-900 dark:text-[#8d95a8] dark:hover:text-white cursor-pointer"
-              >
-                {muted ? (
-                  <VolumeX className="w-4 h-4" />
-                ) : (
-                  <Volume2 className="w-4 h-4" />
-                )}
-              </button>
-              <button
-                type="button"
-                aria-label="Close Amy chat panel"
-                onClick={() => onSetOpen(false)}
-                className="min-w-[36px] min-h-[36px] rounded-lg flex items-center justify-center text-slate-500 hover:text-slate-900 dark:text-[#8d95a8] dark:hover:text-white cursor-pointer"
-              >
-                <X className="w-4 h-4" />
-              </button>
+    <div
+      className="fixed inset-0 z-[70] flex justify-end bg-[#1C1F1C]/35 dark:bg-black/60 backdrop-blur-[2px]"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Amy Agronomist drawer"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onSetOpen(false);
+      }}
+    >
+      <section className="w-full max-w-md h-full bg-[#F6F4EF] dark:bg-[#141614] border-l border-[#DCD8CE] dark:border-[#2B2F2B] flex flex-col">
+        {/* Drawer header */}
+        <div className="px-5 py-4 border-b border-[#DCD8CE] dark:border-[#2B2F2B] flex items-center justify-between gap-3">
+          <div className="min-w-0">
+            <h2 className="font-serif-editorial text-lg font-medium text-[#1C1F1C] dark:text-[#EAE6DF] truncate">
+              Amy Agronomist
+            </h2>
+            <div className={`text-[11px] font-medium ${statusTone}`}>
+              {statusText}
             </div>
           </div>
 
-          {/* Plant name bar */}
-          <div className="px-3.5 py-2 border-b border-slate-200 dark:border-[#232838] flex items-center gap-2 bg-white dark:bg-[#12151f]">
-            <Sprout className="w-3.5 h-3.5 text-emerald-500 dark:text-[#34d399] shrink-0" />
-            <input
-              type="text"
-              value={plantName}
-              onChange={(e) => onChangePlantName(e.target.value)}
-              placeholder="What plant are you growing? (e.g. Basil)"
-              aria-label="What plant are you growing?"
-              className="w-full text-xs bg-transparent text-slate-800 dark:text-[#f3f5f9] placeholder:text-slate-400 dark:placeholder:text-[#8d95a8] focus:outline-none"
-            />
-          </div>
-
-          {/* Voice notice or live captions */}
-          {voiceNotice && (
-            <div className="px-3.5 py-2 bg-amber-500/10 border-b border-amber-500/25 text-[11px] text-amber-800 dark:text-[#f59e0b]">
-              {voiceNotice}
-            </div>
-          )}
-
-          {voiceActive && (
-            <div className="px-3.5 py-2 bg-sky-500/10 border-b border-sky-500/25 flex items-center justify-between gap-2 text-[11px] text-sky-700 dark:text-[#38bdf8]">
-              <span className="truncate font-mono">
-                {liveCaption
-                  ? `"${liveCaption}"`
-                  : speechState === 'listening'
-                    ? 'Listening... say "stop" or press Esc to end'
-                    : 'Voice mode active'}
-              </span>
-              <button
-                type="button"
-                onClick={stopVoiceLoop}
-                className="shrink-0 font-semibold underline cursor-pointer"
-              >
-                Stop
-              </button>
-            </div>
-          )}
-
-          {/* Message history */}
-          <div className="flex-1 overflow-y-auto p-3.5 space-y-3 min-h-[180px]">
-            {messages.length === 0 && (
-              <div className="rounded-xl border border-slate-200 dark:border-[#232838] bg-slate-50 dark:bg-[#181c29] p-3 text-xs text-slate-600 dark:text-[#8d95a8] leading-relaxed">
-                {greetingPrefix} I&apos;m Amy. I can see your greenhouse&apos;s live
-                sensors, last 6-hour trends, and setpoints. Ask me anything or
-                tap a quick question below!
-              </div>
-            )}
-
-            {messages.map((msg) => (
-              <div
-                key={msg.id}
-                className={`flex flex-col ${
-                  msg.role === 'user' ? 'items-end' : 'items-start'
-                }`}
-              >
-                <div
-                  className={`max-w-[88%] rounded-2xl px-3.5 py-2.5 text-xs sm:text-[13px] leading-relaxed whitespace-pre-wrap ${
-                    msg.role === 'user'
-                      ? 'bg-[#0f172a] text-white dark:bg-[#eef1f5] dark:text-[#0a0c14] rounded-br-sm'
-                      : 'bg-slate-100 dark:bg-[#181c29] border border-slate-200 dark:border-[#232838] text-slate-900 dark:text-[#f3f5f9] rounded-bl-sm'
-                  }`}
-                >
-                  {msg.text}
-                </div>
-
-                {msg.suggestedSettings && (
-                  <div className="mt-2 w-[92%] rounded-xl border border-emerald-500/35 bg-emerald-500/10 p-3 text-xs">
-                    <div className="font-mono text-[10px] font-semibold uppercase tracking-wider text-emerald-700 dark:text-[#34d399] mb-1.5">
-                      Suggested settings
-                    </div>
-                    <ul className="space-y-1 font-mono text-[11px] text-slate-800 dark:text-[#f3f5f9]">
-                      {(
-                        Object.entries(msg.suggestedSettings) as Array<
-                          [EditableSettingKey, number]
-                        >
-                      ).map(([k, v]) => (
-                        <li key={k} className="flex justify-between gap-2">
-                          <span className="text-slate-600 dark:text-[#8d95a8]">
-                            {SETTING_LABELS[k] || k}
-                          </span>
-                          <span className="font-semibold tabular-nums">{v}</span>
-                        </li>
-                      ))}
-                    </ul>
-                    <button
-                      type="button"
-                      disabled={isViewer}
-                      title={
-                        isViewer
-                          ? 'View only. Ask the owner for control access.'
-                          : undefined
-                      }
-                      onClick={() =>
-                        onApplySuggestedSettings(msg.suggestedSettings!)
-                      }
-                      className="mt-2.5 w-full min-h-[38px] rounded-lg font-semibold text-xs inline-flex items-center justify-center gap-1.5 cursor-pointer bg-[#0f172a] text-white dark:bg-[#eef1f5] dark:text-[#0a0c14] disabled:opacity-45 disabled:cursor-not-allowed"
-                    >
-                      <CheckCircle2 className="w-3.5 h-3.5" />
-                      <span>
-                        {isViewer
-                          ? 'View only (cannot apply)'
-                          : 'Apply to Settings'}
-                      </span>
-                    </button>
-                  </div>
-                )}
-              </div>
-            ))}
-
-            {loading && (
-              <div className="flex items-start">
-                <div className="rounded-2xl rounded-bl-sm bg-slate-100 dark:bg-[#181c29] border border-slate-200 dark:border-[#232838] px-3.5 py-2.5 text-xs text-slate-500 dark:text-[#8d95a8] font-mono">
-                  Amy is checking your sensors...
-                </div>
-              </div>
-            )}
-
-            {errorMsg && (
-              <div className="rounded-xl border border-rose-500/35 bg-rose-500/10 p-3 text-xs text-rose-700 dark:text-[#f87171] flex items-center justify-between gap-2">
-                <span>{errorMsg}</span>
-                {lastFailedText && (
-                  <button
-                    type="button"
-                    onClick={() => void sendMessage(lastFailedText)}
-                    className="shrink-0 inline-flex items-center gap-1 font-semibold underline cursor-pointer"
-                  >
-                    <RotateCcw className="w-3 h-3" />
-                    <span>Retry</span>
-                  </button>
-                )}
-              </div>
-            )}
-            <div ref={listEndRef} />
-          </div>
-
-          {/* 4 Quick-question chips */}
-          <div className="px-3 py-2 border-t border-slate-200 dark:border-[#232838] flex flex-wrap gap-1.5 bg-slate-50/70 dark:bg-[#141824]">
-            {QUICK_QUESTIONS.map((q) => (
-              <button
-                key={q}
-                type="button"
-                disabled={loading}
-                onClick={() => void sendMessage(q)}
-                className="text-[11px] px-2.5 py-1 rounded-full border border-slate-200 dark:border-[#232838] bg-white dark:bg-[#181c29] text-slate-700 dark:text-[#f3f5f9] hover:border-slate-400 dark:hover:border-[#434e6e] cursor-pointer disabled:opacity-45"
-              >
-                {q}
-              </button>
-            ))}
-          </div>
-
-          {/* Input row */}
-          <form
-            onSubmit={(e) => {
-              e.preventDefault();
-              void sendMessage(input);
-            }}
-            className="p-2.5 border-t border-slate-200 dark:border-[#232838] flex items-center gap-1.5 bg-white dark:bg-[#12151f]"
-          >
-            <input
-              type="text"
-              value={input}
-              onChange={(e) => setInput(e.target.value)}
-              placeholder="Ask Amy about your plant..."
-              aria-label="Message Amy"
-              className="flex-1 min-h-[42px] px-3 rounded-xl border border-slate-200 dark:border-[#232838] bg-slate-50 dark:bg-[#181c29] text-xs sm:text-sm text-slate-900 dark:text-[#f3f5f9] focus:outline-none focus:ring-2 focus:ring-emerald-400"
-            />
+          <div className="flex items-center gap-1">
             <button
               type="button"
-              onClick={handleToggleVoice}
-              aria-label={voiceActive ? 'Stop voice chat' : 'Start voice chat'}
-              className={`min-w-[42px] min-h-[42px] rounded-xl border flex items-center justify-center cursor-pointer ${
-                voiceActive
-                  ? 'border-sky-500 bg-sky-500/20 text-sky-600 dark:text-[#38bdf8]'
-                  : 'border-slate-200 dark:border-[#232838] bg-slate-50 dark:bg-[#181c29] text-slate-700 dark:text-[#f3f5f9]'
-              }`}
+              aria-label={muted ? 'Unmute Amy spoken replies' : 'Mute Amy spoken replies'}
+              onClick={() => {
+                const next = !muted;
+                setMuted(next);
+                if (next) stopSpeechSynthesis();
+              }}
+              className="min-w-[36px] min-h-[36px] rounded-md flex items-center justify-center text-[#5C615B] dark:text-[#8F948C] hover:text-[#1C1F1C] dark:hover:text-[#EAE6DF] hover:bg-[#EFECE6] dark:hover:bg-[#1C1F1C] cursor-pointer"
             >
-              {voiceActive ? (
-                <MicOff className="w-4 h-4" />
+              {muted ? (
+                <VolumeX className="w-4 h-4" />
               ) : (
-                <Mic className="w-4 h-4" />
+                <Volume2 className="w-4 h-4" />
               )}
             </button>
             <button
-              type="submit"
-              disabled={!input.trim() || loading}
-              aria-label="Send message to Amy"
-              className="min-w-[42px] min-h-[42px] rounded-xl flex items-center justify-center cursor-pointer bg-[#0f172a] text-white dark:bg-[#eef1f5] dark:text-[#0a0c14] disabled:opacity-45"
+              type="button"
+              aria-label="Close Amy drawer"
+              onClick={() => onSetOpen(false)}
+              className="min-w-[36px] min-h-[36px] rounded-md flex items-center justify-center text-[#5C615B] dark:text-[#8F948C] hover:text-[#1C1F1C] dark:hover:text-[#EAE6DF] hover:bg-[#EFECE6] dark:hover:bg-[#1C1F1C] cursor-pointer"
             >
-              <Send className="w-4 h-4" />
+              <X className="w-4 h-4" />
             </button>
-          </form>
-        </section>
-      )}
+          </div>
+        </div>
 
-      {/* Always-visible Bottom-Right Floating Widget: Mic button + Round 64px Amy Avatar */}
-      <div
-        className="group relative flex items-center gap-2.5"
-        title={disabled ? disabledTooltip : undefined}
-      >
-        {disabled && (
-          <div
-            role="tooltip"
-            className="pointer-events-none absolute bottom-[74px] right-0 whitespace-nowrap rounded-lg border border-slate-200 dark:border-[#232838] bg-white dark:bg-[#181c29] px-3 py-1.5 font-mono text-[11px] text-slate-700 dark:text-[#f3f5f9] shadow-lg opacity-0 group-hover:opacity-100 transition-opacity"
+        {/* Drawer tab switcher: Chat | Suggestions */}
+        <div
+          role="tablist"
+          aria-label="Amy views"
+          className="px-5 border-b border-[#DCD8CE] dark:border-[#2B2F2B] flex items-center gap-6 bg-[#F6F4EF] dark:bg-[#141614]"
+        >
+          <button
+            type="button"
+            role="tab"
+            aria-selected={drawerTab === 'chat'}
+            onClick={() => setDrawerTab('chat')}
+            className={`py-2.5 text-xs font-medium border-b-2 -mb-px transition-colors cursor-pointer whitespace-nowrap ${
+              drawerTab === 'chat'
+                ? 'border-[#2A4734] dark:border-[#7E9E87] text-[#1C1F1C] dark:text-[#EAE6DF]'
+                : 'border-transparent text-[#686D66] dark:text-[#8F948C] hover:text-[#1C1F1C] dark:hover:text-[#EAE6DF]'
+            }`}
           >
-            {disabledTooltip}
+            Chat
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={drawerTab === 'suggestions'}
+            onClick={() => setDrawerTab('suggestions')}
+            className={`py-2.5 text-xs font-medium border-b-2 -mb-px transition-colors cursor-pointer inline-flex items-center gap-1.5 whitespace-nowrap ${
+              drawerTab === 'suggestions'
+                ? 'border-[#2A4734] dark:border-[#7E9E87] text-[#1C1F1C] dark:text-[#EAE6DF]'
+                : 'border-transparent text-[#686D66] dark:text-[#8F948C] hover:text-[#1C1F1C] dark:hover:text-[#EAE6DF]'
+            }`}
+          >
+            <span>Suggestions</span>
+            {suggestions.length > 0 && (
+              <span className="font-mono text-[11px] tabular-nums text-[#686D66] dark:text-[#8F948C]">
+                {suggestions.length}
+              </span>
+            )}
+          </button>
+        </div>
+
+        {/* Plant specimen bar */}
+        <div className="px-5 py-2.5 border-b border-[#DCD8CE] dark:border-[#2B2F2B] flex items-center gap-2.5 bg-[#EFECE6]/60 dark:bg-[#1C1F1C]/60">
+          <Sprout className="w-3.5 h-3.5 text-[#5C615B] dark:text-[#8F948C] shrink-0" />
+          <input
+            type="text"
+            value={plantName}
+            onChange={(e) => onChangePlantName(e.target.value)}
+            placeholder="Specimen name (e.g. Sweet Basil, Monstera)"
+            aria-label="What plant are you growing?"
+            className="w-full text-xs bg-transparent text-[#1C1F1C] dark:text-[#EAE6DF] placeholder:text-[#686D66] dark:placeholder:text-[#8F948C] focus:outline-none"
+          />
+        </div>
+
+        {/* Voice notice or live captions */}
+        {voiceNotice && (
+          <div className="px-5 py-2 border-b border-[#DCD8CE] dark:border-[#2B2F2B] text-[11px] text-[#9A5B25] dark:text-[#C99053] bg-[#EFECE6] dark:bg-[#1C1F1C]">
+            {voiceNotice}
           </div>
         )}
 
-        <button
-          type="button"
-          disabled={disabled}
-          onClick={handleToggleVoice}
-          aria-label={
-            disabled
-              ? disabledTooltip
-              : voiceActive
-                ? 'Stop Amy voice chat'
-                : 'Start Amy voice chat'
-          }
-          title={
-            disabled
-              ? disabledTooltip
-              : voiceActive
-                ? 'Stop voice chat'
-                : 'Voice chat with Amy'
-          }
-          className={`w-12 h-12 rounded-2xl border shadow-xl flex items-center justify-center transition-all focus:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400 ${
-            disabled
-              ? 'opacity-55 grayscale cursor-not-allowed border-slate-200 dark:border-[#232838] bg-white dark:bg-[#181c29] text-slate-500'
-              : voiceActive
-                ? 'border-sky-400 bg-sky-500 text-white animate-pulse cursor-pointer'
-                : 'border-slate-200 dark:border-[#2c334a] bg-white dark:bg-[#181c29] text-slate-800 dark:text-[#f3f5f9] hover:border-slate-400 dark:hover:border-[#49557a] cursor-pointer'
-          }`}
-        >
-          {voiceActive && !disabled ? (
-            <MicOff className="w-5 h-5" />
-          ) : (
-            <Mic className="w-5 h-5" />
-          )}
-        </button>
+        {voiceActive && (
+          <div className="px-5 py-2 border-b border-[#DCD8CE] dark:border-[#2B2F2B] bg-[#EFECE6] dark:bg-[#1C1F1C] flex items-center justify-between gap-2 text-[11px] text-[#2A4734] dark:text-[#7E9E87]">
+            <span className="truncate font-mono">
+              {liveCaption
+                ? `"${liveCaption}"`
+                : speechState === 'listening'
+                  ? 'Listening... say "stop" or press Esc'
+                  : 'Voice mode active'}
+            </span>
+            <button
+              type="button"
+              onClick={stopVoiceLoop}
+              className="shrink-0 font-medium underline cursor-pointer"
+            >
+              Stop
+            </button>
+          </div>
+        )}
 
-        <button
-          type="button"
-          disabled={disabled}
-          onClick={handleAvatarClick}
-          aria-label={
-            disabled
-              ? disabledTooltip
-              : speechState === 'speaking'
-                ? 'Stop Amy speaking'
-                : open
-                  ? 'Close Amy Assistant'
-                  : 'Open Amy Assistant'
-          }
-          title={disabled ? disabledTooltip : 'Chat with Amy'}
-          className={`relative w-16 h-16 rounded-full bg-[#eef1f5] border-2 border-slate-300 dark:border-white shadow-2xl flex items-center justify-center transition-transform focus:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400 ${
-            disabled
-              ? 'opacity-55 grayscale cursor-not-allowed'
-              : 'hover:scale-105 cursor-pointer'
-          } ${
-            !disabled && speechState === 'listening'
-              ? 'ring-4 ring-sky-400/60 animate-pulse'
-              : ''
-          }`}
-        >
-          <AmyFaceSvg speaking={!disabled && speechState === 'speaking'} size="lg" />
-          <span
-            className={`absolute -top-0.5 -right-0.5 w-4 h-4 rounded-full border-2 border-white dark:border-[#0a0c14] ${statusDotClass}`}
-          />
-        </button>
-      </div>
+        {drawerTab === 'chat' ? (
+          <>
+            {/* Message history */}
+            <div className="flex-1 overflow-y-auto px-5 py-4 space-y-4">
+              {messages.length === 0 && (
+                <div className="border-l-2 border-[#2A4734] dark:border-[#7E9E87] pl-3.5 py-1 text-xs text-[#686D66] dark:text-[#8F948C] leading-relaxed">
+                  {greetingPrefix} I&apos;m Amy. I review your chamber&apos;s
+                  live readings, 6-hour history, and current setpoints. Ask a
+                  question or choose a prompt below.
+                </div>
+              )}
+
+              {messages.map((msg) => {
+                const linkedRecord = msg.suggestionId
+                  ? suggestionById.get(msg.suggestionId)
+                  : undefined;
+                const effectiveStatus =
+                  linkedRecord?.status ?? msg.suggestionStatus;
+
+                const proposal =
+                  msg.role === 'assistant' && msg.suggestedSettings && settings
+                    ? prepareSetpointProposal({
+                        rawPatch:
+                          linkedRecord?.proposed ?? msg.suggestedSettings,
+                        currentSettings:
+                          effectiveStatus &&
+                          (linkedRecord?.previous || msg.suggestionPrevious)
+                            ? {
+                                ...settings,
+                                ...(linkedRecord?.previous ??
+                                  msg.suggestionPrevious),
+                              }
+                            : settings,
+                        tempUnit,
+                        maxPumpSeconds,
+                      })
+                    : null;
+
+                const isBusy =
+                  busyActionId === msg.id ||
+                  (linkedRecord !== undefined &&
+                    busyActionId === linkedRecord.id);
+
+                return (
+                  <div
+                    key={msg.id}
+                    className={`flex flex-col ${
+                      msg.role === 'user' ? 'items-end' : 'items-start'
+                    }`}
+                  >
+                    <div
+                      className={`max-w-[88%] rounded-md px-3.5 py-2.5 text-xs sm:text-[13px] leading-relaxed whitespace-pre-wrap ${
+                        msg.role === 'user'
+                          ? 'bg-[#2A4734] text-[#F6F4EF] dark:bg-[#7E9E87] dark:text-[#141614]'
+                          : 'bg-[#EFECE6] dark:bg-[#1C1F1C] border border-[#DCD8CE] dark:border-[#2B2F2B] text-[#1C1F1C] dark:text-[#EAE6DF]'
+                      }`}
+                    >
+                      {msg.text}
+                    </div>
+
+                    {proposal && (
+                      <div
+                        data-testid="amy-proposal-card"
+                        className="mt-2 w-full max-w-[94%] rounded-md border border-[#DCD8CE] dark:border-[#2B2F2B] bg-[#EFECE6] dark:bg-[#1C1F1C] p-3.5 text-xs"
+                      >
+                        <div className="flex items-center justify-between gap-2 pb-2 border-b border-[#DCD8CE] dark:border-[#2B2F2B]">
+                          <span className="text-[11px] font-medium uppercase tracking-wider text-[#686D66] dark:text-[#8F948C]">
+                            Proposed setpoints
+                          </span>
+                          {effectiveStatus === 'applied' ? (
+                            <span className="text-[11px] font-medium text-[#2E5A3C] dark:text-[#7E9E87]">
+                              ● Applied
+                            </span>
+                          ) : effectiveStatus === 'reverted' ? (
+                            <span className="text-[11px] font-medium text-[#686D66] dark:text-[#8F948C]">
+                              ● Reverted
+                            </span>
+                          ) : effectiveStatus === 'dismissed' ? (
+                            <span className="text-[11px] text-[#686D66] dark:text-[#8F948C]">
+                              Dismissed
+                            </span>
+                          ) : (
+                            <span className="font-mono text-[11px] tabular-nums text-[#686D66] dark:text-[#8F948C]">
+                              {proposal.rows.length}{' '}
+                              {proposal.rows.length === 1
+                                ? 'change'
+                                : 'changes'}
+                            </span>
+                          )}
+                        </div>
+
+                        {proposal.rows.length === 0 ? (
+                          <p className="pt-2.5 text-xs text-[#686D66] dark:text-[#8F948C]">
+                            Your active setpoints already match this
+                            recommendation.
+                          </p>
+                        ) : (
+                          <>
+                            <ul className="divide-y divide-[#DCD8CE] dark:divide-[#2B2F2B]">
+                              {proposal.rows.map((row) => (
+                                <li
+                                  key={row.key}
+                                  className="py-2 flex items-baseline justify-between gap-3"
+                                >
+                                  <span className="text-[#686D66] dark:text-[#8F948C] leading-snug">
+                                    {row.label}
+                                  </span>
+                                  <span className="font-mono tabular-nums text-right shrink-0 whitespace-nowrap">
+                                    <span className="text-[#686D66] dark:text-[#8F948C]">
+                                      {row.currentFormatted}
+                                    </span>
+                                    <span className="mx-1.5 text-[#8F948C]">
+                                      →
+                                    </span>
+                                    <span className="font-medium text-[#1C1F1C] dark:text-[#EAE6DF]">
+                                      {row.proposedFormatted}
+                                    </span>
+                                    {row.deltaFormatted && (
+                                      <span className="ml-2 text-[11px] text-[#2A4734] dark:text-[#7E9E87]">
+                                        {row.deltaFormatted}
+                                      </span>
+                                    )}
+                                  </span>
+                                </li>
+                              ))}
+                            </ul>
+
+                            {!effectiveStatus &&
+                              proposal.autoAdjustedHysteresis && (
+                                <p className="mt-2 text-[11px] text-[#686D66] dark:text-[#8F948C]">
+                                  Paired vent threshold adjusted to preserve
+                                  safe hysteresis.
+                                </p>
+                              )}
+
+                            {!effectiveStatus &&
+                              proposal.validationErrors.length > 0 && (
+                                <p className="mt-2 text-[11px] text-[#9E332B] dark:text-[#D4726A]">
+                                  {proposal.validationErrors[0]}
+                                </p>
+                              )}
+
+                            {!effectiveStatus && isViewer && (
+                              <p className="mt-2 text-[11px] text-[#9A5B25] dark:text-[#C99053]">
+                                View only — ask the owner for control access.
+                              </p>
+                            )}
+
+                            {!effectiveStatus && !isViewer && isOffline && (
+                              <p className="mt-2 text-[11px] text-[#9A5B25] dark:text-[#C99053]">
+                                ● Offline — connect ESP32 to apply directly.
+                              </p>
+                            )}
+
+                            {/* Action bar by status */}
+                            {!effectiveStatus && (
+                              <div className="mt-3 pt-2.5 border-t border-[#DCD8CE] dark:border-[#2B2F2B] flex flex-wrap items-center gap-2">
+                                <button
+                                  type="button"
+                                  disabled={
+                                    isViewer ||
+                                    isOffline ||
+                                    !proposal.isValid ||
+                                    isBusy
+                                  }
+                                  onClick={() => {
+                                    setBusyActionId(msg.id);
+                                    void onApplyProposalNow({
+                                      messageId: msg.id,
+                                      proposed: proposal.proposed,
+                                      previous: proposal.previous,
+                                      summary: summarizeProposalRationale(
+                                        msg.text,
+                                      ),
+                                    }).finally(() => setBusyActionId(null));
+                                  }}
+                                  className="min-h-[34px] px-3.5 rounded-md font-medium text-xs inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer bg-[#2A4734] text-[#F6F4EF] hover:bg-[#213829] dark:bg-[#7E9E87] dark:text-[#141614] dark:hover:bg-[#90B099] disabled:opacity-45 disabled:cursor-not-allowed"
+                                >
+                                  <Check className="w-3.5 h-3.5" />
+                                  <span>
+                                    {isBusy ? 'Applying...' : 'Apply now'}
+                                  </span>
+                                </button>
+
+                                <button
+                                  type="button"
+                                  disabled={isViewer || isBusy}
+                                  onClick={() =>
+                                    onReviewInControls(proposal.proposed)
+                                  }
+                                  className="min-h-[34px] px-3 rounded-md border border-[#DCD8CE] dark:border-[#2B2F2B] bg-[#F6F4EF] dark:bg-[#141614] text-xs font-medium text-[#1C1F1C] dark:text-[#EAE6DF] hover:border-[#2A4734] dark:hover:border-[#7E9E87] inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+                                >
+                                  <SlidersHorizontal className="w-3 h-3" />
+                                  <span>Load in Controls</span>
+                                </button>
+
+                                <button
+                                  type="button"
+                                  disabled={isViewer || isBusy}
+                                  onClick={() => {
+                                    setBusyActionId(msg.id);
+                                    void onDismissProposal({
+                                      messageId: msg.id,
+                                      proposed: proposal.proposed,
+                                      previous: proposal.previous,
+                                      summary: summarizeProposalRationale(
+                                        msg.text,
+                                      ),
+                                    }).finally(() => setBusyActionId(null));
+                                  }}
+                                  className="ml-auto text-xs text-[#686D66] dark:text-[#8F948C] hover:text-[#1C1F1C] dark:hover:text-[#EAE6DF] px-1 py-1 whitespace-nowrap cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+                                >
+                                  Dismiss
+                                </button>
+                              </div>
+                            )}
+
+                            {effectiveStatus === 'applied' && (
+                              <div className="mt-3 pt-2.5 border-t border-[#DCD8CE] dark:border-[#2B2F2B] flex items-center justify-between gap-2">
+                                <span className="text-[11px] text-[#686D66] dark:text-[#8F948C]">
+                                  {isDemo
+                                    ? 'Active in simulated controller'
+                                    : 'Synced to controller'}
+                                </span>
+                                <button
+                                  type="button"
+                                  disabled={isViewer || isOffline || isBusy}
+                                  onClick={() => {
+                                    const revertRecord: AmySuggestionRecord =
+                                      linkedRecord ?? {
+                                        id: msg.suggestionId ?? msg.id,
+                                        status: 'applied',
+                                        plantName,
+                                        summary: summarizeProposalRationale(
+                                          msg.text,
+                                        ),
+                                        actorEmail: '',
+                                        actorName: '',
+                                        proposed: proposal.proposed,
+                                        previous:
+                                          msg.suggestionPrevious ??
+                                          proposal.previous,
+                                        createdAtMs: msg.tsMs,
+                                        updatedAtMs: msg.tsMs,
+                                      };
+                                    setBusyActionId(revertRecord.id);
+                                    void onRevertSuggestion(
+                                      revertRecord,
+                                    ).finally(() => setBusyActionId(null));
+                                  }}
+                                  className="min-h-[32px] px-3 rounded-md border border-[#DCD8CE] dark:border-[#2B2F2B] bg-[#F6F4EF] dark:bg-[#141614] text-xs font-medium text-[#1C1F1C] dark:text-[#EAE6DF] hover:border-[#2A4734] dark:hover:border-[#7E9E87] inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+                                >
+                                  <RotateCcw className="w-3 h-3" />
+                                  <span>
+                                    {isBusy ? 'Reverting...' : 'Revert'}
+                                  </span>
+                                </button>
+                              </div>
+                            )}
+
+                            {effectiveStatus === 'reverted' && (
+                              <div className="mt-2.5 pt-2 border-t border-[#DCD8CE] dark:border-[#2B2F2B] text-[11px] text-[#686D66] dark:text-[#8F948C]">
+                                Previous setpoints restored.
+                              </div>
+                            )}
+                          </>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+
+              {loading && (
+                <div className="flex items-start">
+                  <div className="rounded-md bg-[#EFECE6] dark:bg-[#1C1F1C] border border-[#DCD8CE] dark:border-[#2B2F2B] px-3.5 py-2 text-xs text-[#686D66] dark:text-[#8F948C]">
+                    {thinkingLabel}
+                  </div>
+                </div>
+              )}
+
+              {errorMsg && (
+                <div className="rounded-md border border-[#9E332B]/40 dark:border-[#D4726A]/40 bg-[#EFECE6] dark:bg-[#1C1F1C] p-3 text-xs text-[#9E332B] dark:text-[#D4726A] flex items-center justify-between gap-2">
+                  <span>{errorMsg}</span>
+                  {lastFailedText && (
+                    <button
+                      type="button"
+                      onClick={() => void sendMessage(lastFailedText)}
+                      className="shrink-0 inline-flex items-center gap-1 font-medium underline cursor-pointer"
+                    >
+                      <RotateCcw className="w-3 h-3" />
+                      <span>Retry</span>
+                    </button>
+                  )}
+                </div>
+              )}
+              <div ref={listEndRef} />
+            </div>
+
+            {/* Quick prompts */}
+            <div className="px-5 py-2.5 border-t border-[#DCD8CE] dark:border-[#2B2F2B] flex flex-wrap gap-1.5">
+              {QUICK_QUESTIONS.map((q) => (
+                <button
+                  key={q}
+                  type="button"
+                  disabled={loading}
+                  onClick={() => void sendMessage(q)}
+                  className="text-[11px] px-2.5 py-1 rounded border border-[#DCD8CE] dark:border-[#2B2F2B] bg-[#EFECE6]/70 dark:bg-[#1C1F1C] text-[#1C1F1C] dark:text-[#EAE6DF] hover:border-[#2A4734] dark:hover:border-[#7E9E87] transition-colors cursor-pointer disabled:opacity-45"
+                >
+                  {q}
+                </button>
+              ))}
+            </div>
+
+            {/* Input row */}
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                void sendMessage(input);
+              }}
+              className="px-5 py-3.5 border-t border-[#DCD8CE] dark:border-[#2B2F2B] flex items-center gap-2 bg-[#F6F4EF] dark:bg-[#141614]"
+            >
+              <input
+                type="text"
+                value={input}
+                onChange={(e) => setInput(e.target.value)}
+                placeholder="Ask Amy about your chamber..."
+                aria-label="Message Amy"
+                className="flex-1 min-h-[40px] px-3 rounded-md border border-[#DCD8CE] dark:border-[#2B2F2B] bg-[#EFECE6] dark:bg-[#1C1F1C] text-xs sm:text-sm text-[#1C1F1C] dark:text-[#EAE6DF] placeholder:text-[#686D66] dark:placeholder:text-[#8F948C] focus:outline-none focus:border-[#2A4734] dark:focus:border-[#7E9E87]"
+              />
+              <button
+                type="button"
+                onClick={handleToggleVoice}
+                aria-label={voiceActive ? 'Stop voice chat' : 'Start voice chat'}
+                title={voiceActive ? 'Stop voice chat' : 'Voice chat'}
+                className={`min-w-[40px] min-h-[40px] rounded-md border flex items-center justify-center transition-colors cursor-pointer ${
+                  voiceActive
+                    ? 'border-[#2A4734] bg-[#2A4734] text-[#F6F4EF] dark:border-[#7E9E87] dark:bg-[#7E9E87] dark:text-[#141614]'
+                    : 'border-[#DCD8CE] dark:border-[#2B2F2B] bg-[#EFECE6] dark:bg-[#1C1F1C] text-[#5C615B] dark:text-[#8F948C] hover:text-[#1C1F1C] dark:hover:text-[#EAE6DF]'
+                }`}
+              >
+                {voiceActive ? (
+                  <MicOff className="w-4 h-4" />
+                ) : (
+                  <Mic className="w-4 h-4" />
+                )}
+              </button>
+              <button
+                type="submit"
+                disabled={!input.trim() || loading}
+                aria-label="Send message to Amy"
+                className="min-w-[40px] min-h-[40px] rounded-md flex items-center justify-center cursor-pointer bg-[#2A4734] text-[#F6F4EF] hover:bg-[#213829] dark:bg-[#7E9E87] dark:text-[#141614] dark:hover:bg-[#90B099] disabled:opacity-45"
+              >
+                <Send className="w-4 h-4" />
+              </button>
+            </form>
+          </>
+        ) : (
+          /* Synced Suggestions Ledger */
+          <div className="flex-1 overflow-y-auto px-5 py-4">
+            <div className="pb-3 border-b border-[#DCD8CE] dark:border-[#2B2F2B] flex items-baseline justify-between gap-2">
+              <div className="text-[11px] font-medium uppercase tracking-wider text-[#686D66] dark:text-[#8F948C]">
+                Recommendation history
+              </div>
+              <span className="text-[11px] text-[#686D66] dark:text-[#8F948C]">
+                {isDemo ? 'Stored locally' : 'Synced across devices'}
+              </span>
+            </div>
+
+            {suggestions.length === 0 ? (
+              <div className="py-10 text-center space-y-3">
+                <p className="text-xs text-[#686D66] dark:text-[#8F948C] leading-relaxed max-w-[260px] mx-auto">
+                  No setpoint recommendations recorded yet. Ask Amy to review
+                  live telemetry and propose calibrated targets.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => void sendMessage('Recommend optimal setpoints')}
+                  className="min-h-[36px] px-4 rounded-md border border-[#DCD8CE] dark:border-[#2B2F2B] bg-[#EFECE6] dark:bg-[#1C1F1C] text-xs font-medium text-[#1C1F1C] dark:text-[#EAE6DF] hover:border-[#2A4734] dark:hover:border-[#7E9E87] cursor-pointer whitespace-nowrap"
+                >
+                  Ask Amy to tune setpoints
+                </button>
+              </div>
+            ) : (
+              <ul className="divide-y divide-[#DCD8CE] dark:divide-[#2B2F2B]">
+                {suggestions.map((record) => {
+                  const diffRows = buildRecordDiffRows(record, tempUnit);
+                  const isBusy = busyActionId === record.id;
+                  return (
+                    <li
+                      key={record.id}
+                      data-testid="amy-suggestion-ledger-item"
+                      className="py-4 space-y-2.5"
+                    >
+                      <div className="flex items-baseline justify-between gap-2">
+                        <span
+                          className={`text-xs font-medium ${
+                            record.status === 'applied'
+                              ? 'text-[#2E5A3C] dark:text-[#7E9E87]'
+                              : 'text-[#686D66] dark:text-[#8F948C]'
+                          }`}
+                        >
+                          {record.status === 'applied'
+                            ? '● Applied'
+                            : record.status === 'reverted'
+                              ? '● Reverted'
+                              : 'Dismissed'}
+                        </span>
+                        <span className="font-mono text-[11px] tabular-nums text-[#686D66] dark:text-[#8F948C]">
+                          {formatSuggestionTime(record.createdAtMs)}
+                        </span>
+                      </div>
+
+                      <div className="text-[11px] text-[#686D66] dark:text-[#8F948C]">
+                        {record.plantName || 'Chamber specimen'}
+                        {record.actorName ? ` · ${record.actorName}` : ''}
+                      </div>
+
+                      {record.summary && (
+                        <p className="text-xs text-[#1C1F1C] dark:text-[#EAE6DF] leading-relaxed">
+                          {record.summary}
+                        </p>
+                      )}
+
+                      {diffRows.length > 0 && (
+                        <div className="rounded-md border border-[#DCD8CE] dark:border-[#2B2F2B] bg-[#EFECE6]/70 dark:bg-[#1C1F1C] px-3 py-1 divide-y divide-[#DCD8CE] dark:divide-[#2B2F2B]">
+                          {diffRows.map((row) => (
+                            <div
+                              key={row.key}
+                              className="py-1.5 flex items-baseline justify-between gap-2 text-[11px]"
+                            >
+                              <span className="text-[#686D66] dark:text-[#8F948C]">
+                                {row.label}
+                              </span>
+                              <span className="font-mono tabular-nums whitespace-nowrap">
+                                <span className="text-[#686D66] dark:text-[#8F948C]">
+                                  {row.previousFormatted}
+                                </span>
+                                <span className="mx-1 text-[#8F948C]">→</span>
+                                <span className="font-medium text-[#1C1F1C] dark:text-[#EAE6DF]">
+                                  {row.proposedFormatted}
+                                </span>
+                                {row.deltaFormatted && (
+                                  <span className="ml-1.5 text-[#2A4734] dark:text-[#7E9E87]">
+                                    {row.deltaFormatted}
+                                  </span>
+                                )}
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+
+                      {record.status === 'applied' && (
+                        <div className="pt-1 flex items-center justify-between gap-2">
+                          <span className="text-[11px] text-[#686D66] dark:text-[#8F948C]">
+                            {isViewer
+                              ? 'View only'
+                              : isOffline
+                                ? '● Offline'
+                                : 'Restore prior values'}
+                          </span>
+                          <button
+                            type="button"
+                            disabled={isViewer || isOffline || isBusy}
+                            onClick={() => {
+                              setBusyActionId(record.id);
+                              void onRevertSuggestion(record).finally(() =>
+                                setBusyActionId(null),
+                              );
+                            }}
+                            className="min-h-[32px] px-3 rounded-md border border-[#DCD8CE] dark:border-[#2B2F2B] bg-[#F6F4EF] dark:bg-[#141614] text-xs font-medium text-[#1C1F1C] dark:text-[#EAE6DF] hover:border-[#2A4734] dark:hover:border-[#7E9E87] inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+                          >
+                            <RotateCcw className="w-3 h-3" />
+                            <span>{isBusy ? 'Reverting...' : 'Revert'}</span>
+                          </button>
+                        </div>
+                      )}
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+          </div>
+        )}
+      </section>
     </div>
-  );
-}
-
-function AmyFaceSvg({
-  speaking,
-  size,
-}: {
-  speaking: boolean;
-  size: 'sm' | 'lg';
-}) {
-  return (
-    <svg
-      viewBox="0 0 64 64"
-      className={size === 'lg' ? 'w-14 h-14' : 'w-7 h-7'}
-      aria-hidden="true"
-    >
-      {/* Tiny green sprout on top */}
-      <path
-        d="M32 10 L32 4"
-        stroke="#10b981"
-        strokeWidth="2.5"
-        strokeLinecap="round"
-      />
-      <path
-        d="M32 7 C26 2 22 4 24 8 C26 10 30 9 32 7 Z"
-        fill="#34d399"
-      />
-      <path
-        d="M32 6 C38 1 42 3 40 7 C38 9 34 8 32 6 Z"
-        fill="#4ade80"
-      />
-
-      {/* Oval dark eyes */}
-      <ellipse cx="23" cy="31" rx="3.2" ry="4.5" fill="#0f172a" />
-      <ellipse cx="41" cy="31" rx="3.2" ry="4.5" fill="#0f172a" />
-      <circle cx="22" cy="29.5" r="1" fill="#ffffff" />
-      <circle cx="40" cy="29.5" r="1" fill="#ffffff" />
-
-      {/* Soft pink cheeks */}
-      <ellipse cx="17" cy="37" rx="4" ry="2.2" fill="#fda4af" opacity="0.8" />
-      <ellipse cx="47" cy="37" rx="4" ry="2.2" fill="#fda4af" opacity="0.8" />
-
-      {/* Mouth: animated speaking oval or friendly smile */}
-      {speaking ? (
-        <ellipse
-          cx="32"
-          cy="41"
-          rx="4.2"
-          ry="3.2"
-          fill="#0f172a"
-          className="animate-pulse"
-        />
-      ) : (
-        <path
-          d="M26 39 Q32 45 38 39"
-          fill="none"
-          stroke="#0f172a"
-          strokeWidth="2.5"
-          strokeLinecap="round"
-        />
-      )}
-    </svg>
   );
 }

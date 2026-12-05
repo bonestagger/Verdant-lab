@@ -159,6 +159,13 @@ export interface PersistedServerData {
   historyByHour: Record<string, HistoryPoint[]>;
 }
 
+export interface HistoryBackupSnapshot {
+  savedAt: number; // unix seconds
+  settingsRev: number;
+  history: HistoryPoint[];
+  events: ServerEvent[];
+}
+
 export interface VerifiedUser {
   uid: string;
   email: string;

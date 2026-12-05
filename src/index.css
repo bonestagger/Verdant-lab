@@ -3,88 +3,105 @@
 
 @layer base {
   :root {
-    --font-display: 'Plus Jakarta Sans', system-ui, sans-serif;
-    --font-sans: 'DM Sans', system-ui, sans-serif;
+    --font-display: 'Newsreader', Georgia, 'Times New Roman', serif;
+    --font-sans: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
     --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
   }
 
   html {
     font-family: var(--font-sans);
+    background-color: #F6F4EF;
+    color: #1C1F1C;
   }
 
-  h1, h2, h3, h4 {
+  html.dark {
+    background-color: #141614;
+    color: #EAE6DF;
+  }
+
+  h1, h2, h3 {
     font-family: var(--font-display);
+    letter-spacing: -0.02em;
   }
 
   code, pre, .font-mono {
     font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+  }
+
+  svg text {
+    font-variant-numeric: tabular-nums;
   }
 }
 
-.tabular-nums {
+.font-serif-editorial {
+  font-family: var(--font-display);
+  letter-spacing: -0.02em;
+}
+
+.font-sans-ui {
+  font-family: var(--font-sans);
+  letter-spacing: normal;
+}
+
+.tabular-nums,
+.gg-tabular {
   font-variant-numeric: tabular-nums;
 }
 
-.gg-grid-bg {
-  background-color: #f4f6fb;
-  background-image:
-    linear-gradient(to right, rgba(15, 23, 42, 0.045) 1px, transparent 1px),
-    linear-gradient(to bottom, rgba(15, 23, 42, 0.045) 1px, transparent 1px);
-  background-size: 32px 32px;
+/* Calm botanical paper canvas (no grid lines) */
+.gg-paper-bg {
+  background-color: #F6F4EF;
 }
 
-.dark .gg-grid-bg {
-  background-color: #0a0c14;
-  background-image:
-    linear-gradient(to right, rgba(255, 255, 255, 0.04) 1px, transparent 1px),
-    linear-gradient(to bottom, rgba(255, 255, 255, 0.04) 1px, transparent 1px);
-  background-size: 32px 32px;
+.dark .gg-paper-bg {
+  background-color: #141614;
 }
 
-/* Custom sleek mission-control range slider */
+/* Refined botanical range slider */
 input[type='range'].gg-slider {
   -webkit-appearance: none;
   appearance: none;
-  height: 6px;
-  border-radius: 9999px;
-  background: #cbd5e1;
+  height: 4px;
+  border-radius: 4px;
+  background: #DCD8CE;
   outline: none;
 }
 
 .dark input[type='range'].gg-slider {
-  background: #2b3245;
+  background: #2B2F2B;
 }
 
 input[type='range'].gg-slider::-webkit-slider-thumb {
   -webkit-appearance: none;
   appearance: none;
-  width: 18px;
-  height: 18px;
-  border-radius: 9999px;
-  background: #0f172a;
-  border: 2px solid #ffffff;
-  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.35);
+  width: 16px;
+  height: 16px;
+  border-radius: 4px;
+  background: #2A4734;
+  border: 2px solid #F6F4EF;
+  box-shadow: 0 1px 2px rgba(28, 31, 28, 0.25);
   cursor: pointer;
 }
 
 .dark input[type='range'].gg-slider::-webkit-slider-thumb {
-  background: #eef1f5;
-  border: 2px solid #0a0c14;
+  background: #7E9E87;
+  border: 2px solid #141614;
 }
 
 input[type='range'].gg-slider::-moz-range-thumb {
-  width: 18px;
-  height: 18px;
-  border-radius: 9999px;
-  background: #0f172a;
-  border: 2px solid #ffffff;
-  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.35);
+  width: 16px;
+  height: 16px;
+  border-radius: 4px;
+  background: #2A4734;
+  border: 2px solid #F6F4EF;
+  box-shadow: 0 1px 2px rgba(28, 31, 28, 0.25);
   cursor: pointer;
 }
 
 .dark input[type='range'].gg-slider::-moz-range-thumb {
-  background: #eef1f5;
-  border: 2px solid #0a0c14;
+  background: #7E9E87;
+  border: 2px solid #141614;
 }
 
 @media (prefers-reduced-motion: reduce) {

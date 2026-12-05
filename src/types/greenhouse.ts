@@ -1,4 +1,4 @@
-export type TabId = 'dashboard' | 'controls' | 'health' | 'analytics';
+export type TabId = 'dashboard' | 'controls' | 'analytics';
 
 export type ConnectionStatus =
   | 'online'
@@ -61,8 +61,66 @@ export type FaultCode =
   | 'water_limit'
   | 'crash_loop';
 
-export interface NotifyStatusResponse {
-  telegram: boolean;
+export interface BackupStatusResponse {
+  historyPointsCount: number;
+  eventsCount: number;
+  lastCloudBackupAt: number | null;
+}
+
+export interface FullBackupPayload {
+  version: 1;
+  exportedAt: number;
+  settingsRev: number;
+  settings: Settings;
+  history: HistoryPoint[];
+  events: ServerEventPayload[];
+}
+
+export interface PumpFlowRates {
+  waterMlPerSec: number;
+  fertMlPerSec: number;
+}
+
+export interface ReservoirConfig {
+  waterCapacityMl: number;
+  fertCapacityMl: number;
+  waterRefilledAtMs: number;
+  fertRefilledAtMs: number;
+  updatedAt?: number;
+}
+
+export type EventCategory = 'water' | 'fert' | 'vent' | 'alert' | 'system';
+
+export type MarkerEventCategory = Exclude<EventCategory, 'system'>;
+
+export interface ChartEventMarker {
+  index: number;
+  tsMs: number;
+  primaryCategory: MarkerEventCategory;
+  events: Array<{
+    id: string;
+    tsMs: number;
+    text: string;
+    category: MarkerEventCategory;
+  }>;
+}
+
+export interface ReservoirTankEstimate {
+  kind: 'water' | 'fert';
+  capacityMl: number;
+  refilledAtMs: number;
+  usedSinceRefillMl: number;
+  remainingMl: number;
+  remainingPct: number;
+  dailyBurnMl: number;
+  daysRemaining: number | null;
+  burnSource: 'history' | 'schedule' | 'idle';
+  status: 'ok' | 'low' | 'empty-estimate' | 'empty-sensor';
+}
+
+export interface ReservoirEstimates {
+  water: ReservoirTankEstimate;
+  fert: ReservoirTankEstimate;
 }
 
 export interface ServerStatePayload {
@@ -214,12 +272,51 @@ export interface StageProfile {
   };
 }
 
+export type SettingsPatch = Partial<Record<EditableSettingKey, number>>;
+
+export type AmySuggestionStatus = 'applied' | 'reverted' | 'dismissed';
+
+export interface SetpointDiffRow {
+  key: EditableSettingKey;
+  label: string;
+  currentValue: number;
+  proposedValue: number;
+  currentFormatted: string;
+  proposedFormatted: string;
+  deltaFormatted: string;
+}
+
+export interface PreparedSetpointProposal {
+  proposed: SettingsPatch;
+  previous: SettingsPatch;
+  rows: SetpointDiffRow[];
+  validationErrors: string[];
+  isValid: boolean;
+  autoAdjustedHysteresis: boolean;
+}
+
+export interface AmySuggestionRecord {
+  id: string;
+  status: AmySuggestionStatus;
+  plantName: string;
+  summary: string;
+  actorEmail: string;
+  actorName: string;
+  proposed: SettingsPatch;
+  previous: SettingsPatch;
+  createdAtMs: number;
+  updatedAtMs: number;
+}
+
 export interface ChatMessage {
   id: string;
   role: 'user' | 'assistant';
   text: string;
   tsMs: number;
-  suggestedSettings?: Partial<Record<EditableSettingKey, number>>;
+  suggestedSettings?: SettingsPatch;
+  suggestionId?: string;
+  suggestionStatus?: AmySuggestionStatus;
+  suggestionPrevious?: SettingsPatch;
 }
 
 export interface SixHourSummary {
@@ -254,10 +351,4 @@ export interface HealthScoreResult {
     severity: 'warning' | 'fault';
     message: string;
   }>;
-}
-
-export interface PhotoCheckResult {
-  whatISee: string;
-  likelyCauses: string;
-  whatToTry: string;
 }

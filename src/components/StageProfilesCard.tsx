@@ -72,29 +72,27 @@ export function StageProfilesCard({
 
   const activeHumLabel = activeStage
     ? activeStage.humRangeLabel
-    : `${settings.humClosePct}-${settings.humOpenPct} %`;
+    : `${settings.humClosePct}–${settings.humOpenPct} %`;
 
   const activeSoilPct = activeStage
     ? activeStage.values.soilDryPct
     : settings.soilDryPct;
 
   return (
-    <section className="rounded-[18px] border border-slate-200 dark:border-[#232838] bg-white dark:bg-[#12151f] p-4 sm:p-5 shadow-sm">
-      <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
-        <div className="flex items-center gap-2.5">
-          <span className="inline-flex h-8 w-8 items-center justify-center rounded-lg bg-slate-100 dark:bg-[#181c29] border border-slate-200 dark:border-[#232838] text-slate-600 dark:text-[#8d95a8]">
-            <Layers className="w-4 h-4" />
-          </span>
-          <div className="flex items-center gap-2 flex-wrap">
-            <h2 className="font-mono text-xs sm:text-[13px] font-semibold uppercase tracking-[0.08em] text-slate-800 dark:text-[#f3f5f9]">
-              ENVIRONMENT STAGE PROFILES
+    <section className="border-b border-[#DCD8CE] dark:border-[#2B2F2B] pb-6">
+      <div className="flex flex-wrap items-baseline justify-between gap-3 mb-4">
+        <div className="flex items-baseline gap-2.5 flex-wrap">
+          <div className="flex items-center gap-2">
+            <Layers className="w-4 h-4 text-[#5C615B] dark:text-[#8F948C]" />
+            <h2 className="font-serif-editorial text-2xl font-medium text-[#1C1F1C] dark:text-[#EAE6DF]">
+              Stage Profiles
             </h2>
-            {!activeStage && (
-              <span className="font-mono text-[11px] px-2 py-0.5 rounded-md border border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-[#f59e0b]">
-                Custom
-              </span>
-            )}
           </div>
+          {!activeStage && (
+            <span className="text-xs font-medium text-[#9A5B25] dark:text-[#C99053]">
+              · Custom setpoints active
+            </span>
+          )}
         </div>
 
         <button
@@ -106,10 +104,10 @@ export function StageProfilesCard({
               ? 'Maximum of 4 custom profiles reached'
               : 'Save current setpoints as a custom profile'
           }
-          className="inline-flex items-center gap-1.5 min-h-[38px] px-3.5 py-1.5 rounded-xl font-medium text-xs transition-colors cursor-pointer bg-[#0f172a] text-white hover:bg-slate-800 dark:bg-[#eef1f5] dark:text-[#0a0c14] dark:hover:bg-white disabled:opacity-45 disabled:cursor-not-allowed focus:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400"
+          className="inline-flex items-center gap-1.5 min-h-[36px] px-3.5 rounded-md font-medium text-xs transition-colors cursor-pointer bg-[#2A4734] text-[#F6F4EF] hover:bg-[#213829] dark:bg-[#7E9E87] dark:text-[#141614] dark:hover:bg-[#90B099] disabled:opacity-45 disabled:cursor-not-allowed"
         >
           <Plus className="w-3.5 h-3.5" />
-          <span>Save Current</span>
+          <span>Save current</span>
         </button>
       </div>
 
@@ -124,10 +122,10 @@ export function StageProfilesCard({
           return (
             <div
               key={stage.id}
-              className={`relative rounded-[12px] border transition-all ${
+              className={`relative rounded-md border transition-colors ${
                 isActive
-                  ? 'bg-[#0f172a] text-white border-[#0f172a] dark:bg-[#eef1f5] dark:text-[#0a0c14] dark:border-[#eef1f5] shadow-sm'
-                  : 'bg-slate-50 dark:bg-[#181c29] text-slate-900 dark:text-[#f3f5f9] border-slate-200 dark:border-[#232838] hover:border-slate-300 dark:hover:border-[#343c54]'
+                  ? 'bg-[#2A4734] text-[#F6F4EF] border-[#2A4734] dark:bg-[#7E9E87] dark:text-[#141614] dark:border-[#7E9E87]'
+                  : 'bg-[#EFECE6]/70 dark:bg-[#1C1F1C] text-[#1C1F1C] dark:text-[#EAE6DF] border-[#DCD8CE] dark:border-[#2B2F2B] hover:border-[#2A4734] dark:hover:border-[#7E9E87]'
               }`}
             >
               <button
@@ -142,33 +140,33 @@ export function StageProfilesCard({
                     ? 'View only. Ask the owner for control access.'
                     : undefined
                 }
-                className="w-full text-left p-2.5 sm:p-3.5 min-h-[88px] rounded-[12px] cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed focus:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400"
+                className="w-full text-left p-3.5 min-h-[86px] rounded-md cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed focus:outline-none focus-visible:ring-2 focus-visible:ring-[#2A4734]"
               >
-                <div className="flex flex-wrap items-center justify-between gap-1 mb-1">
+                <div className="flex items-center justify-between gap-1 mb-1">
                   <span
-                    className={`font-mono text-[9.5px] sm:text-[10px] tracking-[0.06em] uppercase truncate max-w-full ${
+                    className={`text-[11px] truncate max-w-full ${
                       isActive
-                        ? 'text-slate-300 dark:text-slate-600'
-                        : 'text-slate-500 dark:text-[#8d95a8]'
+                        ? 'text-[#F6F4EF]/80 dark:text-[#141614]/75'
+                        : 'text-[#686D66] dark:text-[#8F948C]'
                     }`}
                   >
                     {stage.code}
                   </span>
                   {isActive && (
-                    <span className="inline-flex items-center gap-0.5 font-mono text-[9.5px] sm:text-[10px] font-semibold px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 dark:bg-[#0a0c14]/10 dark:text-[#0a0c14] shrink-0">
-                      <Check className="w-2.5 h-2.5" />
-                      ACTIVE
+                    <span className="inline-flex items-center gap-0.5 text-[11px] font-medium shrink-0">
+                      <Check className="w-3 h-3" />
+                      Active
                     </span>
                   )}
                 </div>
-                <div className="font-semibold text-[13px] sm:text-sm leading-snug pr-4">
+                <div className="font-medium text-sm leading-snug pr-5">
                   {stage.name}
                 </div>
                 <div
-                  className={`font-mono text-[10.5px] sm:text-[11px] mt-1 tabular-nums ${
+                  className={`font-mono text-[11px] mt-1.5 tabular-nums ${
                     isActive
-                      ? 'text-slate-300 dark:text-slate-700'
-                      : 'text-slate-500 dark:text-[#8d95a8]'
+                      ? 'text-[#F6F4EF]/85 dark:text-[#141614]/80'
+                      : 'text-[#686D66] dark:text-[#8F948C]'
                   }`}
                 >
                   {stageTemp} · {stage.humRangeLabel}
@@ -183,10 +181,10 @@ export function StageProfilesCard({
                     onDeleteCustomStage(stage.id);
                   }}
                   aria-label={`Delete custom profile ${stage.name}`}
-                  className={`absolute bottom-2.5 right-2.5 p-1.5 rounded-lg transition-colors cursor-pointer ${
+                  className={`absolute bottom-2.5 right-2.5 p-1.5 rounded transition-colors cursor-pointer ${
                     isActive
-                      ? 'text-slate-300 hover:text-white dark:text-slate-600 dark:hover:text-[#0a0c14]'
-                      : 'text-slate-400 hover:text-rose-500 dark:text-[#8d95a8] dark:hover:text-[#f87171]'
+                      ? 'text-[#F6F4EF]/75 hover:text-[#F6F4EF] dark:text-[#141614]/70 dark:hover:text-[#141614]'
+                      : 'text-[#686D66] hover:text-[#9E332B] dark:text-[#8F948C] dark:hover:text-[#D4726A]'
                   }`}
                 >
                   <Trash2 className="w-3.5 h-3.5" />
@@ -197,36 +195,29 @@ export function StageProfilesCard({
         })}
       </div>
 
-      <div className="mt-3.5 pt-3 border-t border-slate-200 dark:border-[#232838] flex flex-col lg:flex-row lg:items-center justify-between gap-2.5">
-        <p className="text-xs text-slate-600 dark:text-[#8d95a8] leading-relaxed">
-          <span className="font-mono font-semibold text-slate-900 dark:text-[#f3f5f9] uppercase mr-1.5">
-            {activeStage ? activeStage.code : 'CUSTOM'}
-          </span>
+      <div className="mt-4 flex flex-col lg:flex-row lg:items-center justify-between gap-2 text-xs">
+        <p className="text-[#686D66] dark:text-[#8F948C] leading-relaxed">
+          <strong className="font-medium text-[#1C1F1C] dark:text-[#EAE6DF] mr-1.5">
+            {activeStage ? activeStage.name : 'Custom'}:
+          </strong>
           {activeStage
             ? activeStage.description
-            : 'Custom setpoints active from manual slider adjustments.'}
+            : 'Manual slider adjustments are currently active.'}
         </p>
 
-        <div className="flex flex-wrap items-center gap-1.5 shrink-0">
-          <span className="font-mono text-[11px] px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-[#181c29] border border-slate-200 dark:border-[#232838] text-slate-700 dark:text-[#f3f5f9] tabular-nums">
-            Temp {activeTempLabel}
-          </span>
-          <span className="font-mono text-[11px] px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-[#181c29] border border-slate-200 dark:border-[#232838] text-slate-700 dark:text-[#f3f5f9] tabular-nums">
-            RH {activeHumLabel}
-          </span>
-          <span className="font-mono text-[11px] px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-[#181c29] border border-slate-200 dark:border-[#232838] text-slate-700 dark:text-[#f3f5f9] tabular-nums">
-            Soil &lt; {activeSoilPct}%
-          </span>
+        <div className="font-mono text-[11px] text-[#1C1F1C] dark:text-[#EAE6DF] tabular-nums shrink-0">
+          Temp {activeTempLabel} · RH {activeHumLabel} · Soil &lt;{' '}
+          {activeSoilPct}%
         </div>
       </div>
 
-      <p className="mt-2.5 text-[11px] text-slate-500 dark:text-[#8d95a8]">
-        These are rough starting values. Check your plant&apos;s care guide and
-        watch how fast the soil dries. A bigger pot needs a longer watering time.
+      <p className="mt-2 text-[11px] text-[#686D66] dark:text-[#8F948C]">
+        Starting reference values only — adjust watering duration to suit pot
+        volume and substrate drainage.
       </p>
 
       {isViewer && (
-        <p className="mt-2 text-[11px] font-mono text-amber-600 dark:text-[#f59e0b]">
+        <p className="mt-2 text-xs text-[#9A5B25] dark:text-[#C99053]">
           View only. Ask the owner for control access.
         </p>
       )}
@@ -234,86 +225,88 @@ export function StageProfilesCard({
       {/* Confirm apply stage modal */}
       {confirmStage && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 backdrop-blur-xs p-4"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-[#1C1F1C]/45 dark:bg-black/70 backdrop-blur-[2px] p-4"
           role="dialog"
           aria-modal="true"
           aria-labelledby="stage-confirm-title"
         >
-          <div className="w-full max-w-md rounded-[18px] border border-slate-200 dark:border-[#232838] bg-white dark:bg-[#12151f] p-5 shadow-2xl">
+          <div className="w-full max-w-md rounded-md border border-[#DCD8CE] dark:border-[#2B2F2B] bg-[#F6F4EF] dark:bg-[#1C1F1C] p-5 shadow-xl">
             <div className="flex items-start justify-between gap-3">
               <h3
                 id="stage-confirm-title"
-                className="text-base font-semibold text-slate-900 dark:text-[#f3f5f9]"
+                className="font-serif-editorial text-xl font-medium text-[#1C1F1C] dark:text-[#EAE6DF]"
               >
-                Apply {confirmStage.name} to the greenhouse?
+                Apply {confirmStage.name}?
               </h3>
               <button
                 type="button"
                 aria-label="Close confirmation"
                 onClick={() => setConfirmStage(null)}
-                className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 dark:hover:text-white cursor-pointer"
+                className="p-1.5 rounded text-[#5C615B] dark:text-[#8F948C] hover:text-[#1C1F1C] dark:hover:text-[#EAE6DF] cursor-pointer"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
-            <p className="mt-1.5 text-xs text-slate-600 dark:text-[#8d95a8]">
-              This will update your greenhouse setpoints in one command. Your
-              fertiliser dose duration ({settings.fertSeconds} s) stays unchanged.
+            <p className="mt-1.5 text-xs text-[#686D66] dark:text-[#8F948C] leading-relaxed">
+              This updates chamber setpoints in a single command. Your
+              fertiliser dose duration ({settings.fertSeconds} s) stays
+              unchanged.
             </p>
 
-            <div className="mt-4 grid grid-cols-2 gap-2 rounded-xl border border-slate-200 dark:border-[#232838] bg-slate-50 dark:bg-[#181c29] p-3 font-mono text-xs tabular-nums">
-              <div>
-                <span className="text-slate-500 dark:text-[#8d95a8] block text-[10px]">
-                  TEMP OPEN / CLOSE
-                </span>
-                <span className="font-semibold text-slate-900 dark:text-[#f3f5f9]">
-                  {formatTempValue(confirmStage.values.tempOpenC, tempUnit, 0)}° /{' '}
-                  {formatTempValue(confirmStage.values.tempCloseC, tempUnit, 0)}°
-                  {tempUnit}
-                </span>
+            <dl className="mt-4 divide-y divide-[#DCD8CE] dark:divide-[#2B2F2B] border-y border-[#DCD8CE] dark:border-[#2B2F2B] text-xs">
+              <div className="py-2 flex items-center justify-between gap-2">
+                <dt className="text-[#686D66] dark:text-[#8F948C]">
+                  Temperature open / close
+                </dt>
+                <dd className="font-mono font-medium text-[#1C1F1C] dark:text-[#EAE6DF] tabular-nums">
+                  {formatTempValue(confirmStage.values.tempOpenC, tempUnit, 0)}°
+                  / {formatTempValue(confirmStage.values.tempCloseC, tempUnit, 0)}
+                  °{tempUnit}
+                </dd>
               </div>
-              <div>
-                <span className="text-slate-500 dark:text-[#8d95a8] block text-[10px]">
-                  HUMIDITY OPEN / CLOSE
-                </span>
-                <span className="font-semibold text-slate-900 dark:text-[#f3f5f9]">
+              <div className="py-2 flex items-center justify-between gap-2">
+                <dt className="text-[#686D66] dark:text-[#8F948C]">
+                  Humidity open / close
+                </dt>
+                <dd className="font-mono font-medium text-[#1C1F1C] dark:text-[#EAE6DF] tabular-nums">
                   {confirmStage.values.humOpenPct}% /{' '}
                   {confirmStage.values.humClosePct}%
-                </span>
+                </dd>
               </div>
-              <div>
-                <span className="text-slate-500 dark:text-[#8d95a8] block text-[10px]">
-                  WATER BELOW / CYCLE
-                </span>
-                <span className="font-semibold text-slate-900 dark:text-[#f3f5f9]">
+              <div className="py-2 flex items-center justify-between gap-2">
+                <dt className="text-[#686D66] dark:text-[#8F948C]">
+                  Water below / pulse
+                </dt>
+                <dd className="font-mono font-medium text-[#1C1F1C] dark:text-[#EAE6DF] tabular-nums">
                   &lt; {confirmStage.values.soilDryPct}% ·{' '}
                   {confirmStage.values.waterSeconds} s
-                </span>
+                </dd>
               </div>
-              <div>
-                <span className="text-slate-500 dark:text-[#8d95a8] block text-[10px]">
-                  FERTILISER EVERY
-                </span>
-                <span className="font-semibold text-slate-900 dark:text-[#f3f5f9]">
-                  {Math.round(confirmStage.values.fertEveryHours / 24)} days
-                </span>
+              <div className="py-2 flex items-center justify-between gap-2">
+                <dt className="text-[#686D66] dark:text-[#8F948C]">
+                  Fertiliser interval
+                </dt>
+                <dd className="font-mono font-medium text-[#1C1F1C] dark:text-[#EAE6DF] tabular-nums">
+                  Every {Math.round(confirmStage.values.fertEveryHours / 24)}{' '}
+                  days
+                </dd>
               </div>
-            </div>
+            </dl>
 
-            <div className="mt-5 flex items-center justify-end gap-2.5">
+            <div className="mt-5 flex items-center justify-end gap-2">
               <button
                 type="button"
                 onClick={() => setConfirmStage(null)}
-                className="min-h-[44px] px-4 rounded-xl border border-slate-200 dark:border-[#232838] text-sm font-medium text-slate-700 dark:text-[#f3f5f9] hover:bg-slate-100 dark:hover:bg-[#181c29] cursor-pointer"
+                className="min-h-[38px] px-4 rounded-md border border-[#DCD8CE] dark:border-[#2B2F2B] text-xs font-medium text-[#1C1F1C] dark:text-[#EAE6DF] hover:bg-[#EFECE6] dark:hover:bg-[#141614] cursor-pointer"
               >
                 Cancel
               </button>
               <button
                 type="button"
                 onClick={handleConfirmApply}
-                className="min-h-[44px] px-4 rounded-xl text-sm font-semibold bg-[#0f172a] text-white hover:bg-slate-800 dark:bg-[#eef1f5] dark:text-[#0a0c14] dark:hover:bg-white cursor-pointer"
+                className="min-h-[38px] px-4 rounded-md text-xs font-medium bg-[#2A4734] text-[#F6F4EF] hover:bg-[#213829] dark:bg-[#7E9E87] dark:text-[#141614] cursor-pointer"
               >
-                Apply
+                Apply profile
               </button>
             </div>
           </div>
@@ -323,22 +316,22 @@ export function StageProfilesCard({
       {/* Save custom stage modal */}
       {saveModalOpen && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 backdrop-blur-xs p-4"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-[#1C1F1C]/45 dark:bg-black/70 backdrop-blur-[2px] p-4"
           role="dialog"
           aria-modal="true"
           aria-labelledby="save-stage-title"
         >
           <form
             onSubmit={handleCreateCustom}
-            className="w-full max-w-sm rounded-[18px] border border-slate-200 dark:border-[#232838] bg-white dark:bg-[#12151f] p-5 shadow-2xl"
+            className="w-full max-w-sm rounded-md border border-[#DCD8CE] dark:border-[#2B2F2B] bg-[#F6F4EF] dark:bg-[#1C1F1C] p-5 shadow-xl"
           >
             <h3
               id="save-stage-title"
-              className="text-base font-semibold text-slate-900 dark:text-[#f3f5f9]"
+              className="font-serif-editorial text-xl font-medium text-[#1C1F1C] dark:text-[#EAE6DF]"
             >
-              Save custom stage profile
+              Save custom profile
             </h3>
-            <p className="mt-1 text-xs text-slate-600 dark:text-[#8d95a8]">
+            <p className="mt-1 text-xs text-[#686D66] dark:text-[#8F948C]">
               Saves your current temperature, humidity, soil, and watering
               setpoints ({4 - customStages.length} slots left).
             </p>
@@ -347,22 +340,22 @@ export function StageProfilesCard({
               maxLength={28}
               autoFocus
               required
-              placeholder="e.g. Basil Summer"
+              placeholder="e.g. Sweet Basil Summer"
               value={customName}
               onChange={(e) => setCustomName(e.target.value)}
-              className="mt-3 w-full min-h-[44px] px-3.5 rounded-xl border border-slate-200 dark:border-[#232838] bg-slate-50 dark:bg-[#181c29] text-sm text-slate-900 dark:text-[#f3f5f9] focus:outline-none focus:ring-2 focus:ring-emerald-400"
+              className="mt-3.5 w-full min-h-[40px] px-3 rounded-md border border-[#DCD8CE] dark:border-[#2B2F2B] bg-[#EFECE6] dark:bg-[#141614] text-sm text-[#1C1F1C] dark:text-[#EAE6DF] focus:outline-none focus:border-[#2A4734] dark:focus:border-[#7E9E87]"
             />
-            <div className="mt-4 flex justify-end gap-2">
+            <div className="mt-5 flex justify-end gap-2">
               <button
                 type="button"
                 onClick={() => setSaveModalOpen(false)}
-                className="min-h-[44px] px-4 rounded-xl border border-slate-200 dark:border-[#232838] text-sm text-slate-700 dark:text-[#f3f5f9] cursor-pointer"
+                className="min-h-[38px] px-4 rounded-md border border-[#DCD8CE] dark:border-[#2B2F2B] text-xs font-medium text-[#1C1F1C] dark:text-[#EAE6DF] hover:bg-[#EFECE6] dark:hover:bg-[#141614] cursor-pointer"
               >
                 Cancel
               </button>
               <button
                 type="submit"
-                className="min-h-[44px] px-4 rounded-xl text-sm font-semibold bg-[#0f172a] text-white dark:bg-[#eef1f5] dark:text-[#0a0c14] cursor-pointer"
+                className="min-h-[38px] px-4 rounded-md text-xs font-medium bg-[#2A4734] text-[#F6F4EF] hover:bg-[#213829] dark:bg-[#7E9E87] dark:text-[#141614] cursor-pointer"
               >
                 Save profile
               </button>

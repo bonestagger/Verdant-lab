@@ -4,6 +4,7 @@ import type {
   DeviceInfo,
   DeviceSyncReply,
   FaultCode,
+  HistoryBackupSnapshot,
   HistoryPoint,
   MemberEntry,
   PersistedServerData,
@@ -17,11 +18,11 @@ import type {
 
 export const MAX_PUMP_SECONDS = 15;
 export const DEVICE_ONLINE_TIMEOUT_MS = 15_000;
-export const OFFLINE_TELEGRAM_MS = 2 * 60_000;
 export const COMMAND_MAX_AGE_MS = 30_000;
 export const ALERT_COOLDOWN_MS = 30 * 60_000;
 export const PUMP_USER_COOLDOWN_MS = 2_000;
 export const MAX_EVENTS = 100;
+export const MAX_CLOUD_BACKUP_HISTORY = 1200;
 
 export const VALID_FAULTS: ReadonlySet<FaultCode> = new Set<FaultCode>([
   'none',
@@ -68,7 +69,6 @@ export interface EngineState {
   lastSeenMs: number | null;
   wasEverOnline: boolean;
   offlineAlertActive: boolean;
-  telegramOfflineAlertSent: boolean;
   lastFault: FaultCode;
   soilFaultAlertActive: boolean;
   lastAlertCooldownMs: Record<string, number>;
@@ -86,6 +86,7 @@ export interface EngineState {
   minuteAcc: MinuteAccumulator | null;
   sevenDayCache: { computedAtMs: number; points: HistoryPoint[] } | null;
   pumpRunsLog: Array<{ tsMs: number; kind: 'water' | 'fert' }>;
+  lastCloudBackupAt: number | null; // unix seconds
 }
 
 export function hashDeviceKey(rawKey: string): string {
@@ -153,7 +154,6 @@ export function createEngineState(
     lastSeenMs: null,
     wasEverOnline: false,
     offlineAlertActive: false,
-    telegramOfflineAlertSent: false,
     lastFault: 'none',
     soilFaultAlertActive: false,
     lastAlertCooldownMs: {},
@@ -188,6 +188,7 @@ export function createEngineState(
     minuteAcc: null,
     sevenDayCache: null,
     pumpRunsLog: [],
+    lastCloudBackupAt: null,
   };
 }
 
@@ -889,19 +890,6 @@ export function checkOfflineTransition(
   return false;
 }
 
-export function checkTwoMinuteOfflineWatchdog(
-  state: EngineState,
-  nowMs = Date.now(),
-): boolean {
-  if (!state.wasEverOnline || state.lastSeenMs === null) return false;
-  if (state.telegramOfflineAlertSent) return false;
-  if (nowMs - state.lastSeenMs >= OFFLINE_TELEGRAM_MS) {
-    state.telegramOfflineAlertSent = true;
-    return true;
-  }
-  return false;
-}
-
 /**
  * Exact Section 9.3 sync protocol step-by-step.
  */
@@ -915,7 +903,6 @@ export function handleDeviceSync(
   eventsChanged: boolean;
   historyFlushed: boolean;
   faultTransition: { prev: FaultCode; next: FaultCode } | null;
-  returnedAfterTwoMinOffline: boolean;
 } {
   let settingsChanged = false;
   let eventsChanged = false;
@@ -925,11 +912,6 @@ export function handleDeviceSync(
     state.offlineAlertActive = false;
     pushServerEvent(state, 'info', 'Device is back online', nowMs);
     eventsChanged = true;
-  }
-
-  const returnedAfterTwoMinOffline = state.telegramOfflineAlertSent;
-  if (state.telegramOfflineAlertSent) {
-    state.telegramOfflineAlertSent = false;
   }
 
   const prevFault = state.lastFault;
@@ -1087,7 +1069,6 @@ export function handleDeviceSync(
     eventsChanged,
     historyFlushed,
     faultTransition,
-    returnedAfterTwoMinOffline,
   };
 }
 
@@ -1406,5 +1387,281 @@ export function computeSixHourServerSummary(
     lightAvg: lStat.avg,
     waterRuns,
     fertRuns,
+  };
+}
+
+export function countHistoryPoints(state: EngineState): number {
+  let total = 0;
+  for (const pts of Object.values(state.historyByHour)) {
+    total += pts.length;
+  }
+  if (state.minuteAcc && state.minuteAcc.count > 0) {
+    total += 1;
+  }
+  return total;
+}
+
+export function collectAllHistoryPoints(
+  state: EngineState,
+  nowMs = Date.now(),
+): HistoryPoint[] {
+  const cutoffSec = Math.floor(nowMs / 1000) - 8 * 24 * 3600;
+  const byTs = new Map<number, HistoryPoint>();
+
+  for (const pts of Object.values(state.historyByHour)) {
+    for (const p of pts) {
+      if (p.t >= cutoffSec) {
+        byTs.set(p.t, p);
+      }
+    }
+  }
+
+  if (state.minuteAcc && state.minuteAcc.count > 0) {
+    const curT = state.minuteAcc.minuteKey * 60;
+    if (curT >= cutoffSec) {
+      byTs.set(curT, {
+        t: curT,
+        temp:
+          state.minuteAcc.tempCount > 0
+            ? Number(
+                (state.minuteAcc.tempSum / state.minuteAcc.tempCount).toFixed(1),
+              )
+            : null,
+        hum:
+          state.minuteAcc.humCount > 0
+            ? Number(
+                (state.minuteAcc.humSum / state.minuteAcc.humCount).toFixed(1),
+              )
+            : null,
+        soil: Math.round(state.minuteAcc.soilSum / state.minuteAcc.count),
+        light: Math.round(state.minuteAcc.lightSum / state.minuteAcc.count),
+      });
+    }
+  }
+
+  return Array.from(byTs.values()).sort((a, b) => a.t - b.t);
+}
+
+/**
+ * Compact sensor history so a Firestore backup document always stays safely
+ * under the 1 MB document limit (<= 1200 points: 1-min resolution for the
+ * latest 8 hours + 15-min averages for 8 h – 7 d) and <= 100 events.
+ */
+export function buildCompactedCloudBackup(
+  state: EngineState,
+  nowMs = Date.now(),
+): HistoryBackupSnapshot {
+  const all = collectAllHistoryPoints(state, nowMs);
+  const nowSec = Math.floor(nowMs / 1000);
+  const eightHoursAgoSec = nowSec - 8 * 3600;
+  const sevenDaysAgoSec = nowSec - 7 * 24 * 3600;
+
+  const recentFine: HistoryPoint[] = [];
+  const olderBuckets = new Map<
+    number,
+    {
+      tempSum: number;
+      tempCount: number;
+      humSum: number;
+      humCount: number;
+      soilSum: number;
+      lightSum: number;
+      count: number;
+    }
+  >();
+
+  for (const p of all) {
+    if (p.t < sevenDaysAgoSec) continue;
+    if (p.t >= eightHoursAgoSec) {
+      recentFine.push(p);
+    } else {
+      const bucketT = Math.floor(p.t / 900) * 900; // 15-minute buckets
+      const b = olderBuckets.get(bucketT) ?? {
+        tempSum: 0,
+        tempCount: 0,
+        humSum: 0,
+        humCount: 0,
+        soilSum: 0,
+        lightSum: 0,
+        count: 0,
+      };
+      if (p.temp !== null) {
+        b.tempSum += p.temp;
+        b.tempCount += 1;
+      }
+      if (p.hum !== null) {
+        b.humSum += p.hum;
+        b.humCount += 1;
+      }
+      b.soilSum += p.soil;
+      b.lightSum += p.light;
+      b.count += 1;
+      olderBuckets.set(bucketT, b);
+    }
+  }
+
+  const olderAveraged: HistoryPoint[] = [...olderBuckets.entries()]
+    .sort((a, b) => a[0] - b[0])
+    .map(([t, b]) => ({
+      t,
+      temp:
+        b.tempCount > 0 ? Number((b.tempSum / b.tempCount).toFixed(1)) : null,
+      hum: b.humCount > 0 ? Number((b.humSum / b.humCount).toFixed(1)) : null,
+      soil: Math.round(b.soilSum / b.count),
+      light: Math.round(b.lightSum / b.count),
+    }));
+
+  const combined = [...olderAveraged, ...recentFine]
+    .sort((a, b) => a.t - b.t)
+    .slice(-MAX_CLOUD_BACKUP_HISTORY);
+
+  return {
+    savedAt: nowSec,
+    settingsRev: state.settingsRev,
+    history: combined,
+    events: state.events.slice(0, MAX_EVENTS),
+  };
+}
+
+export function buildFullJsonBackup(
+  state: EngineState,
+  nowMs = Date.now(),
+): {
+  version: 1;
+  exportedAt: number;
+  settingsRev: number;
+  settings: ServerSettings;
+  history: HistoryPoint[];
+  events: ServerEvent[];
+} {
+  return {
+    version: 1,
+    exportedAt: Math.floor(nowMs / 1000),
+    settingsRev: state.settingsRev,
+    settings: { ...state.settings },
+    history: collectAllHistoryPoints(state, nowMs),
+    events: state.events.slice(0, MAX_EVENTS),
+  };
+}
+
+export function mergeImportedHistoryAndEvents(
+  state: EngineState,
+  raw: unknown,
+  nowMs = Date.now(),
+):
+  | {
+      ok: true;
+      addedHistory: number;
+      addedEvents: number;
+      totalHistory: number;
+      totalEvents: number;
+    }
+  | { ok: false; error: string } {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { ok: false, error: 'Backup must be a JSON object.' };
+  }
+  const obj = raw as Record<string, unknown>;
+  const rawHistory = Array.isArray(obj.history) ? obj.history : null;
+  const rawEvents = Array.isArray(obj.events) ? obj.events : null;
+
+  if (!rawHistory && !rawEvents) {
+    return {
+      ok: false,
+      error: 'Backup file must contain a "history" or "events" array.',
+    };
+  }
+
+  const nowSec = Math.floor(nowMs / 1000);
+  const cutoffSec = nowSec - 8 * 24 * 3600;
+  let addedHistory = 0;
+
+  if (rawHistory) {
+    const capped = rawHistory.slice(-12_000);
+    for (const item of capped) {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+      const p = item as Record<string, unknown>;
+      if (!isFiniteNum(p.t) || p.t < cutoffSec || p.t > nowSec + 300) continue;
+      if (!isFiniteNum(p.soil) || p.soil < 0 || p.soil > 100) continue;
+      if (!isFiniteNum(p.light) || p.light < 0 || p.light > 100) continue;
+
+      const temp =
+        p.temp === null || p.temp === undefined
+          ? null
+          : isFiniteNum(p.temp) && p.temp >= -40 && p.temp <= 85
+            ? Number(p.temp.toFixed(1))
+            : null;
+      const hum =
+        p.hum === null || p.hum === undefined
+          ? null
+          : isFiniteNum(p.hum) && p.hum >= 0 && p.hum <= 100
+            ? Number(p.hum.toFixed(1))
+            : null;
+
+      const point: HistoryPoint = {
+        t: Math.floor(p.t),
+        temp,
+        hum,
+        soil: Math.round(p.soil),
+        light: Math.round(p.light),
+      };
+
+      const hourKey = getUtcHourKey(point.t * 1000);
+      const arr = state.historyByHour[hourKey] ?? [];
+      if (!arr.some((existing) => existing.t === point.t)) {
+        arr.push(point);
+        arr.sort((a, b) => a.t - b.t);
+        state.historyByHour[hourKey] = arr;
+        addedHistory += 1;
+      }
+    }
+    if (addedHistory > 0) {
+      state.sevenDayCache = null;
+      pruneOldHistoryHours(state, nowMs);
+    }
+  }
+
+  let addedEvents = 0;
+  if (rawEvents) {
+    const existingKeys = new Set(
+      state.events.map((e) => `${e.id}|${e.t}|${e.text}`),
+    );
+    const existingContentKeys = new Set(
+      state.events.map((e) => `${e.t}|${e.text}`),
+    );
+    const merged: ServerEvent[] = [...state.events];
+
+    for (const item of rawEvents.slice(0, MAX_EVENTS)) {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+      const e = item as Record<string, unknown>;
+      const text = truncateStr(e.text, 140);
+      if (!text || !isFiniteNum(e.t) || e.t <= 0) continue;
+      const t = Math.floor(e.t);
+      const level: 'info' | 'alert' = e.level === 'alert' ? 'alert' : 'info';
+      const id =
+        truncateStr(e.id, 64) ||
+        `imp-${t}-${(state.eventCounter += 1)}`;
+      const exactKey = `${id}|${t}|${text}`;
+      const contentKey = `${t}|${text}`;
+      if (existingKeys.has(exactKey) || existingContentKeys.has(contentKey)) {
+        continue;
+      }
+      existingKeys.add(exactKey);
+      existingContentKeys.add(contentKey);
+      merged.push({ id, t, level, text });
+      addedEvents += 1;
+    }
+
+    if (addedEvents > 0) {
+      merged.sort((a, b) => b.t - a.t);
+      state.events = merged.slice(0, MAX_EVENTS);
+    }
+  }
+
+  return {
+    ok: true,
+    addedHistory,
+    addedEvents,
+    totalHistory: countHistoryPoints(state),
+    totalEvents: state.events.length,
   };
 }

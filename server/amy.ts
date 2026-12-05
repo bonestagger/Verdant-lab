@@ -1,4 +1,4 @@
-import { GoogleGenAI, Type } from '@google/genai';
+import { GoogleGenAI, ThinkingLevel } from '@google/genai';
 import type { AuthenticatedMember, FaultCode } from './types';
 import {
   computeSixHourServerSummary,
@@ -123,7 +123,11 @@ export function buildServerAmySystemInstruction(params: {
 - Help the student check these items safely step by step (unplug power before touching wires!). Remind them to clear the fault only AFTER fixing the cause (by clicking "I fixed it - restart automatic mode" on the red banner or holding the RESET FAULT button on GPIO 23 for 2 seconds). You can NEVER clear the fault yourself.`
       : 'SAFETY LOCKOUT STATUS: none (automatic mode is allowed to run).';
 
-  return `You are Amy, the friendly agronomy assistant of a student's ESP32 smart greenhouse called Verdant. Use simple, clear language and short answers. Use the data below. If the data is missing, offline, or looks wrong, say so honestly instead of guessing. Never tell the user to do anything unsafe with electricity, water near electronics, or chemicals. ${roleGuidance}
+  return `You are Amy, the friendly agronomy assistant of a student's ESP32 smart greenhouse called Verdant. Use simple, clear language and short answers.
+CONVERSATION & COMMON PHRASES:
+- Respond warmly and naturally to all common everyday phrases and small talk—such as "hi", "hello", "hey", "good morning/afternoon/evening", "how are you", "what's up", "who are you", "what can you do", "thanks", "thank you", "ok", "cool", "great", "sorry", "bye", and "goodbye". Greet the person by first name when natural and never refuse or deflect casual conversation.
+- If the user sends an incomplete, cut-off, or unclear message (like a fragment or random characters), NEVER say "I can't answer this". Instead, reply kindly with something like: "I'm sorry, I couldn't quite understand that. Could you tell me a bit more about what you'd like to check—like your plant, watering, sensors, or settings?"
+- For plant or greenhouse questions, use the data below—if sensor data is missing, offline, or looks wrong, say so honestly instead of guessing. Never tell the user to do anything unsafe with electricity, water near electronics, or chemicals. ${roleGuidance}
 
 SIGNED-IN PERSON:
 - First name: ${member.firstName} (address them warmly by first name when natural)
@@ -193,10 +197,85 @@ Pins:
 ${PIN_TABLE_TEXT}
 
 SUGGESTED SETTINGS RULE:
-If (and only if) you recommend changing settings, put ONLY the changed keys and values inside ONE fenced code block labelled \`settings\` containing valid JSON with values strictly inside the allowed ranges above, for example:
+- When the user asks to optimize, tune, adjust, or recommend setpoints—or when live readings or 6-hour trends clearly show a setpoint should change for their plant—include ONE fenced code block labelled \`settings\` containing valid JSON with ONLY the keys that differ from CURRENT SETTINGS JSON.
+- The app renders this \`settings\` block as a one-click "Apply now / Load in Controls" diff card beneath your reply, so keep your prose to 2–3 crisp sentences explaining *why* those specific adjustments help the plant.
+- Always stay strictly within ALLOWED SETTINGS RANGES.
+- Whenever you change \`tempOpenC\` or \`tempCloseC\`, include BOTH keys so \`tempCloseC\` is 2–3 °C below \`tempOpenC\`.
+- Whenever you change \`humOpenPct\` or \`humClosePct\`, include BOTH keys so \`humClosePct\` is 8–10 points below \`humOpenPct\`.
+- Never emit a \`settings\` block for casual greetings or pure informational questions where no change is warranted.
+Example:
 \`\`\`settings
-{"soilDryPct": 40, "tempOpenC": 29, "tempCloseC": 26}
+{"soilDryPct": 42, "tempOpenC": 28, "tempCloseC": 25, "humOpenPct": 76, "humClosePct": 68}
 \`\`\``;
+}
+
+export interface NormalizedAmyTurn {
+  role: 'user' | 'model';
+  parts: Array<{ text: string }>;
+}
+
+/**
+ * Normalizes chat history + current user message for Gemini multi-turn `contents`:
+ * - Always starts with a `user` turn (strips orphaned leading `model` turns after truncation)
+ * - Strictly alternates `user` and `model` roles (deduplicates/merges consecutive same-role turns
+ *   caused by retries or earlier failed requests)
+ * - Always ends with the current `user` message
+ */
+export function normalizeAmyContents(
+  history: Array<{ role: 'user' | 'assistant'; text: string }>,
+  message: string,
+): NormalizedAmyTurn[] {
+  const trimmedMsg = message.trim().slice(0, 1500);
+  const rawTurns: Array<{ role: 'user' | 'model'; text: string }> = history
+    .slice(-10)
+    .filter(
+      (m) =>
+        m &&
+        (m.role === 'user' || m.role === 'assistant') &&
+        typeof m.text === 'string' &&
+        m.text.trim().length > 0,
+    )
+    .map((m) => ({
+      role: m.role === 'assistant' ? 'model' : 'user',
+      text: m.text.trim().slice(0, 1500),
+    }));
+
+  if (trimmedMsg) {
+    const last = rawTurns[rawTurns.length - 1];
+    if (!last || last.role !== 'user' || last.text !== trimmedMsg) {
+      rawTurns.push({ role: 'user', text: trimmedMsg });
+    }
+  }
+
+  // Strip any leading model turns (e.g. when a 10-message slice starts on an assistant reply)
+  while (rawTurns.length > 0 && rawTurns[0].role === 'model') {
+    rawTurns.shift();
+  }
+
+  // Collapse consecutive same-role turns so roles strictly alternate user/model
+  const alternating: NormalizedAmyTurn[] = [];
+  for (const turn of rawTurns) {
+    const prev = alternating[alternating.length - 1];
+    if (prev && prev.role === turn.role) {
+      const prevText = prev.parts[0]?.text ?? '';
+      if (prevText !== turn.text) {
+        prev.parts[0] = {
+          text: `${prevText}\n\n${turn.text}`.slice(0, 3000),
+        };
+      }
+    } else {
+      alternating.push({
+        role: turn.role,
+        parts: [{ text: turn.text }],
+      });
+    }
+  }
+
+  if (alternating.length === 0 && trimmedMsg) {
+    alternating.push({ role: 'user', parts: [{ text: trimmedMsg }] });
+  }
+
+  return alternating;
 }
 
 export async function runAmyChat(params: {
@@ -227,152 +306,66 @@ export async function runAmyChat(params: {
     language: params.language,
   });
 
-  const cleanHistory = params.history
-    .slice(-10)
-    .filter(
-      (m) =>
-        m &&
-        (m.role === 'user' || m.role === 'assistant') &&
-        typeof m.text === 'string' &&
-        m.text.trim().length > 0,
-    )
-    .map((m) => ({
-      role: m.role === 'assistant' ? 'model' : 'user',
-      parts: [{ text: m.text.slice(0, 1500) }],
-    }));
+  const contents = normalizeAmyContents(params.history, params.message);
 
-  // Ensure the new message is at the end if not already included
-  const trimmedMsg = params.message.trim().slice(0, 1500);
-  const lastTurn = cleanHistory[cleanHistory.length - 1];
-  if (
-    !lastTurn ||
-    lastTurn.role !== 'user' ||
-    lastTurn.parts[0]?.text !== trimmedMsg
-  ) {
-    cleanHistory.push({ role: 'user', parts: [{ text: trimmedMsg }] });
-  }
-
-  try {
-    const response = await ai.models.generateContent({
-      model: 'gemini-4-hydrogen',
-      contents: cleanHistory,
-      config: { systemInstruction },
-    });
-    const replyText = (response.text ?? '').trim();
-    if (!replyText) {
-      return {
-        ok: false,
-        status: 502,
-        error: 'Amy returned an empty answer. Please try again.',
-      };
-    }
-    return { ok: true, text: replyText };
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : '';
-    const status = msg.includes('429')
-      ? 429
-      : msg.includes('403') || msg.includes('API_KEY')
-        ? 403
-        : 500;
-    return {
-      ok: false,
-      status,
-      error:
-        status === 429
-          ? 'Amy is a bit busy right now. Please wait a moment and try again.'
-          : 'Could not get an answer from Amy right now. Please try again.',
-    };
-  }
-}
-
-export async function runLeafPhotoCheck(params: {
-  state: EngineState;
-  member: AuthenticatedMember;
-  imageBase64: string;
-  mimeType: string;
-  plantName: string;
-  activeStageName: string | null;
-}): Promise<
-  | {
-      ok: true;
-      result: { whatISee: string; likelyCauses: string; whatToTry: string };
-    }
-  | { ok: false; status: number; error: string }
-> {
-  const ai = getAiClient();
-  if (!ai) {
-    return {
-      ok: false,
-      status: 503,
-      error:
-        'Photo check is not configured yet (add GEMINI_API_KEY in Settings > Secrets).',
-    };
-  }
-
-  const systemInstruction = buildServerAmySystemInstruction({
-    state: params.state,
-    member: params.member,
-    plantName: params.plantName,
-    activeStageName: params.activeStageName,
-    voiceMode: false,
-  });
-
-  try {
-    const response = await ai.models.generateContent({
-      model: 'gemini-4-hydrogen',
-      contents: {
-        parts: [
-          {
-            inlineData: {
-              mimeType: params.mimeType,
-              data: params.imageBase64,
-            },
-          },
-          {
-            text: 'Inspect this plant/leaf photo alongside the greenhouse sensor data. Use simple, clear student-friendly words. Reply in JSON with three short fields: whatISee, likelyCauses, and whatToTry.',
-          },
-        ],
-      },
-      config: {
-        systemInstruction,
-        responseMimeType: 'application/json',
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            whatISee: { type: Type.STRING },
-            likelyCauses: { type: Type.STRING },
-            whatToTry: { type: Type.STRING },
-          },
-          required: ['whatISee', 'likelyCauses', 'whatToTry'],
+  let lastErr: unknown = null;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const response = await ai.models.generateContent({
+        model: 'gemini-4-hydrogen',
+        contents,
+        config: {
+          systemInstruction,
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
         },
-      },
-    });
+      });
+      const replyText = (response.text ?? '').trim();
+      if (replyText) {
+        return { ok: true, text: replyText };
+      }
+      lastErr = new Error('empty_response');
+    } catch (err) {
+      lastErr = err;
+      const msg = err instanceof Error ? err.message : '';
+      const isNonRetryable =
+        msg.includes('400') ||
+        msg.includes('403') ||
+        msg.includes('404') ||
+        msg.includes('API_KEY');
+      if (isNonRetryable) {
+        break;
+      }
+    }
+    if (attempt === 0) {
+      await new Promise((resolve) => setTimeout(resolve, 450));
+    }
+  }
 
-    const parsed = JSON.parse((response.text ?? '{}').trim()) as {
-      whatISee?: string;
-      likelyCauses?: string;
-      whatToTry?: string;
-    };
-
-    return {
-      ok: true,
-      result: {
-        whatISee:
-          parsed.whatISee ||
-          'Could not clearly make out leaf details in this photo.',
-        likelyCauses:
-          parsed.likelyCauses || 'Lighting or focus may be hiding signs.',
-        whatToTry:
-          parsed.whatToTry ||
-          'Try taking a clear close-up photo in bright natural light.',
-      },
-    };
-  } catch {
+  const msg = lastErr instanceof Error ? lastErr.message : '';
+  if (msg === 'empty_response') {
     return {
       ok: false,
-      status: 500,
+      status: 502,
       error:
-        'Could not check that photo right now. Please try again with a smaller image.',
+        "I'm sorry, I couldn't understand that. Could you try rephrasing your question?",
     };
   }
+  const status = msg.includes('429') || msg.includes('RESOURCE_EXHAUSTED')
+    ? 429
+    : msg.includes('403') || msg.includes('API_KEY')
+      ? 403
+      : 500;
+  console.error(
+    `[Amy] chat request failed (status=${status}): ${msg.slice(0, 180)}`,
+  );
+  return {
+    ok: false,
+    status,
+    error:
+      status === 429
+        ? 'Amy is a bit busy right now. Please wait a moment and try again.'
+        : status === 403
+          ? 'Amy could not authenticate with Gemini. Please check GEMINI_API_KEY.'
+          : "I'm sorry, I couldn't understand that right now. Please try rephrasing or asking again.",
+  };
 }

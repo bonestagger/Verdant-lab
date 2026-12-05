@@ -1,8 +1,11 @@
 import fs from 'fs';
 import path from 'path';
 import type {
+  HistoryBackupSnapshot,
+  HistoryPoint,
   MemberEntry,
   PersistedServerData,
+  ServerEvent,
   ServerSettings,
   UserRole,
 } from './types';
@@ -338,5 +341,199 @@ export async function saveSettingsInFirestoreWithUserToken(
     });
   } catch {
     // ignore
+  }
+}
+
+export async function loadSettingsFromFirestoreWithUserToken(
+  userIdToken: string,
+): Promise<{
+  rev: number;
+  values: Partial<Omit<ServerSettings, 'maxPumpSeconds'>>;
+} | null> {
+  try {
+    const res = await fetch(firestoreDocUrl('config/settings'), {
+      headers: { Authorization: `Bearer ${userIdToken}` },
+    });
+    if (!res.ok) return null;
+    const json = (await res.json()) as { fields?: Record<string, unknown> };
+    const rev = readFsNumber(json.fields?.rev);
+    const valuesField = json.fields?.values as
+      | { mapValue?: { fields?: Record<string, unknown> } }
+      | undefined;
+    const vFields = valuesField?.mapValue?.fields;
+    if (rev === null || !vFields) return null;
+
+    const values: Partial<Omit<ServerSettings, 'maxPumpSeconds'>> = {};
+    const assignNum = (
+      key: keyof Omit<ServerSettings, 'maxPumpSeconds'>,
+    ) => {
+      const n = readFsNumber(vFields[key]);
+      if (n !== null) values[key] = n;
+    };
+    assignNum('soilDryPct');
+    assignNum('waterSeconds');
+    assignNum('fertSeconds');
+    assignNum('fertEveryHours');
+    assignNum('tempOpenC');
+    assignNum('tempCloseC');
+    assignNum('humOpenPct');
+    assignNum('humClosePct');
+    assignNum('growMode');
+    assignNum('growBright');
+    assignNum('growOnBelowPct');
+    assignNum('growStartHour');
+    assignNum('growEndHour');
+    assignNum('growColor');
+
+    return { rev: Math.floor(rev), values };
+  } catch {
+    return null;
+  }
+}
+
+function encodeHistoryPointFs(p: HistoryPoint): Record<string, unknown> {
+  return {
+    mapValue: {
+      fields: {
+        t: { integerValue: String(Math.floor(p.t)) },
+        temp: p.temp === null ? { nullValue: null } : { doubleValue: p.temp },
+        hum: p.hum === null ? { nullValue: null } : { doubleValue: p.hum },
+        soil: { integerValue: String(Math.round(p.soil)) },
+        light: { integerValue: String(Math.round(p.light)) },
+      },
+    },
+  };
+}
+
+function encodeServerEventFs(e: ServerEvent): Record<string, unknown> {
+  return {
+    mapValue: {
+      fields: {
+        id: { stringValue: e.id.slice(0, 64) },
+        t: { integerValue: String(Math.floor(e.t)) },
+        level: { stringValue: e.level === 'alert' ? 'alert' : 'info' },
+        text: { stringValue: e.text.slice(0, 140) },
+      },
+    },
+  };
+}
+
+export async function saveHistoryBackupInFirestoreWithUserToken(
+  snapshot: HistoryBackupSnapshot,
+  userIdToken: string,
+): Promise<{ ok: true } | { ok: false; error: string }> {
+  try {
+    const res = await fetch(firestoreDocUrl('config/backup'), {
+      method: 'PATCH',
+      headers: {
+        Authorization: `Bearer ${userIdToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        fields: {
+          savedAt: { integerValue: String(Math.floor(snapshot.savedAt)) },
+          settingsRev: {
+            integerValue: String(Math.floor(snapshot.settingsRev)),
+          },
+          history: {
+            arrayValue: {
+              values: snapshot.history.slice(-1200).map(encodeHistoryPointFs),
+            },
+          },
+          events: {
+            arrayValue: {
+              values: snapshot.events.slice(0, 100).map(encodeServerEventFs),
+            },
+          },
+        },
+      }),
+    });
+    if (!res.ok) {
+      return {
+        ok: false,
+        error: `Cloud backup failed (HTTP ${res.status}).`,
+      };
+    }
+    return { ok: true };
+  } catch {
+    return {
+      ok: false,
+      error: 'Could not reach Cloud Firestore to save backup.',
+    };
+  }
+}
+
+export async function loadHistoryBackupFromFirestoreWithUserToken(
+  userIdToken: string,
+): Promise<HistoryBackupSnapshot | null> {
+  try {
+    const res = await fetch(firestoreDocUrl('config/backup'), {
+      headers: { Authorization: `Bearer ${userIdToken}` },
+    });
+    if (!res.ok) return null;
+    const json = (await res.json()) as { fields?: Record<string, unknown> };
+    const fields = json.fields;
+    if (!fields) return null;
+
+    const savedAt = readFsNumber(fields.savedAt);
+    const settingsRev = readFsNumber(fields.settingsRev) ?? 0;
+    if (savedAt === null) return null;
+
+    const rawHistoryArr = (
+      fields.history as { arrayValue?: { values?: unknown[] } } | undefined
+    )?.arrayValue?.values;
+    const history: HistoryPoint[] = [];
+    if (Array.isArray(rawHistoryArr)) {
+      for (const item of rawHistoryArr) {
+        const mf = (
+          item as { mapValue?: { fields?: Record<string, unknown> } } | null
+        )?.mapValue?.fields;
+        if (!mf) continue;
+        const t = readFsNumber(mf.t);
+        const soil = readFsNumber(mf.soil);
+        const light = readFsNumber(mf.light);
+        if (t === null || soil === null || light === null) continue;
+        history.push({
+          t: Math.floor(t),
+          temp: readFsNumber(mf.temp),
+          hum: readFsNumber(mf.hum),
+          soil: Math.round(soil),
+          light: Math.round(light),
+        });
+      }
+    }
+
+    const rawEventsArr = (
+      fields.events as { arrayValue?: { values?: unknown[] } } | undefined
+    )?.arrayValue?.values;
+    const events: ServerEvent[] = [];
+    if (Array.isArray(rawEventsArr)) {
+      for (const item of rawEventsArr) {
+        const mf = (
+          item as { mapValue?: { fields?: Record<string, unknown> } } | null
+        )?.mapValue?.fields;
+        if (!mf) continue;
+        const id = readFsString(mf.id);
+        const t = readFsNumber(mf.t);
+        const text = readFsString(mf.text);
+        const levelRaw = readFsString(mf.level);
+        if (!text || t === null) continue;
+        events.push({
+          id: id || `cloud-${Math.floor(t)}-${events.length + 1}`,
+          t: Math.floor(t),
+          level: levelRaw === 'alert' ? 'alert' : 'info',
+          text,
+        });
+      }
+    }
+
+    return {
+      savedAt: Math.floor(savedAt),
+      settingsRev: Math.floor(settingsRev),
+      history,
+      events,
+    };
+  } catch {
+    return null;
   }
 }

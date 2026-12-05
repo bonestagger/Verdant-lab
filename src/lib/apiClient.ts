@@ -1,12 +1,12 @@
 import { auth } from './firebase';
 import type {
   AnalyticsRange,
+  BackupStatusResponse,
   DeviceKeyMeta,
   EditableSettingKey,
+  FullBackupPayload,
   HistoryPoint,
   MemberRecord,
-  NotifyStatusResponse,
-  PhotoCheckResult,
   ServerStatePayload,
   Settings,
   UserRole,
@@ -194,12 +194,42 @@ export function generateNewDeviceKey(): Promise<{
   return apiFetch('/api/device/key', { method: 'POST' });
 }
 
-export function fetchNotifyStatus(): Promise<NotifyStatusResponse> {
-  return apiFetch('/api/notify');
+export function fetchBackupStatus(): Promise<BackupStatusResponse> {
+  return apiFetch('/api/backup/status');
 }
 
-export function sendTestTelegramNotification(): Promise<{ ok: true }> {
-  return apiFetch('/api/notify/test', { method: 'POST' });
+export function downloadFullBackup(): Promise<FullBackupPayload> {
+  return apiFetch('/api/backup');
+}
+
+export function importJsonBackup(payload: unknown): Promise<{
+  ok: true;
+  addedHistory: number;
+  addedEvents: number;
+  totalHistory: number;
+  totalEvents: number;
+}> {
+  return apiFetch('/api/backup/import', { method: 'POST', body: payload });
+}
+
+export function saveCloudBackup(): Promise<{
+  ok: true;
+  savedAt: number;
+  historyCount: number;
+  eventCount: number;
+}> {
+  return apiFetch('/api/backup/cloud', { method: 'POST' });
+}
+
+export function restoreCloudBackup(): Promise<{
+  ok: true;
+  savedAt: number;
+  addedHistory: number;
+  addedEvents: number;
+  totalHistory: number;
+  totalEvents: number;
+}> {
+  return apiFetch('/api/backup/cloud/restore', { method: 'POST' });
 }
 
 export function sendAmyChat(params: {
@@ -211,13 +241,4 @@ export function sendAmyChat(params: {
   language?: string;
 }): Promise<{ text: string }> {
   return apiFetch('/api/ai/chat', { method: 'POST', body: params });
-}
-
-export function analyzeLeafPhoto(params: {
-  imageBase64: string;
-  mimeType: string;
-  plantName: string;
-  activeStageName: string | null;
-}): Promise<PhotoCheckResult> {
-  return apiFetch('/api/ai/analyze-plant', { method: 'POST', body: params });
 }

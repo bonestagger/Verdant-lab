@@ -2,6 +2,11 @@ rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
 
+    // Master default-deny gate for any unmatched path
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
     function signedIn() {
       return request.auth != null && request.auth.token.email_verified == true;
     }
@@ -32,7 +37,8 @@ service cloud.firestore {
         data.keys().hasOnly(['role', 'name', 'email', 'addedAt']) &&
         data.role in ['owner', 'controller', 'viewer'] &&
         data.email is string && data.email.size() >= 3 && data.email.size() <= 254 &&
-        (!('name' in data) || (data.name is string && data.name.size() <= 100));
+        (!('name' in data) || (data.name is string && data.name.size() <= 100)) &&
+        (!('addedAt' in data) || data.addedAt is number);
     }
 
     function isValidDeviceConfig(data) {
@@ -42,12 +48,140 @@ service cloud.firestore {
         data.createdAt is number;
     }
 
+    function isValidSettingsConfig(data) {
+      return data.keys().hasAll(['rev', 'values']) &&
+        data.keys().hasOnly(['rev', 'values']) &&
+        data.rev is number && data.rev >= 0 &&
+        data.values is map;
+    }
+
+    function isValidHistoryBackup(data) {
+      return data.keys().hasAll(['savedAt', 'settingsRev', 'history', 'events']) &&
+        data.keys().hasOnly(['savedAt', 'settingsRev', 'history', 'events']) &&
+        data.savedAt is number && data.savedAt >= 0 &&
+        data.settingsRev is number && data.settingsRev >= 0 &&
+        data.history is list && data.history.size() <= 1200 &&
+        data.events is list && data.events.size() <= 100;
+    }
+
+    function isValidReservoirConfig(data) {
+      return data.keys().hasAll([
+          'waterCapacityMl',
+          'fertCapacityMl',
+          'waterRefilledAtMs',
+          'fertRefilledAtMs',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'waterCapacityMl',
+          'fertCapacityMl',
+          'waterRefilledAtMs',
+          'fertRefilledAtMs',
+          'updatedAt'
+        ]) &&
+        data.waterCapacityMl is number &&
+        data.waterCapacityMl >= 100 &&
+        data.waterCapacityMl <= 50000 &&
+        data.fertCapacityMl is number &&
+        data.fertCapacityMl >= 50 &&
+        data.fertCapacityMl <= 20000 &&
+        data.waterRefilledAtMs is number &&
+        data.waterRefilledAtMs >= 0 &&
+        data.fertRefilledAtMs is number &&
+        data.fertRefilledAtMs >= 0 &&
+        data.updatedAt is number &&
+        data.updatedAt >= 0;
+    }
+
     function isValidUserPrefs(data) {
-      return data.keys().hasOnly(['tempUnit', 'themePref', 'plantName', 'voiceSettings', 'customStages', 'updatedAt']) &&
+      return data.keys().hasOnly([
+          'tempUnit',
+          'themePref',
+          'plantName',
+          'voiceSettings',
+          'customStages',
+          'pumpFlowRates',
+          'pumpHoldToConfirm',
+          'updatedAt'
+        ]) &&
         (!('tempUnit' in data) || data.tempUnit in ['C', 'F']) &&
         (!('themePref' in data) || data.themePref in ['dark', 'light', 'system']) &&
         (!('plantName' in data) || (data.plantName is string && data.plantName.size() <= 100)) &&
-        (!('customStages' in data) || (data.customStages is list && data.customStages.size() <= 4));
+        (!('customStages' in data) || (data.customStages is list && data.customStages.size() <= 4)) &&
+        (!('pumpHoldToConfirm' in data) || data.pumpHoldToConfirm is bool) &&
+        (!('pumpFlowRates' in data) || (
+          data.pumpFlowRates is map &&
+          data.pumpFlowRates.keys().hasOnly(['waterMlPerSec', 'fertMlPerSec']) &&
+          data.pumpFlowRates.waterMlPerSec is number &&
+          data.pumpFlowRates.waterMlPerSec >= 1 &&
+          data.pumpFlowRates.waterMlPerSec <= 500 &&
+          data.pumpFlowRates.fertMlPerSec is number &&
+          data.pumpFlowRates.fertMlPerSec >= 0.5 &&
+          data.pumpFlowRates.fertMlPerSec <= 200
+        ));
+    }
+
+    function isValidId(id) {
+      return id is string &&
+        id.size() >= 1 &&
+        id.size() <= 128 &&
+        id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidSettingsPatchMap(patch) {
+      return patch is map &&
+        patch.size() >= 1 &&
+        patch.size() <= 14 &&
+        patch.keys().hasOnly([
+          'soilDryPct',
+          'waterSeconds',
+          'fertSeconds',
+          'fertEveryHours',
+          'tempOpenC',
+          'tempCloseC',
+          'humOpenPct',
+          'humClosePct',
+          'growMode',
+          'growBright',
+          'growOnBelowPct',
+          'growStartHour',
+          'growEndHour',
+          'growColor'
+        ]);
+    }
+
+    function isValidAmySuggestion(data) {
+      return data.keys().hasAll([
+          'status',
+          'plantName',
+          'summary',
+          'actorEmail',
+          'actorName',
+          'proposed',
+          'previous',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'status',
+          'plantName',
+          'summary',
+          'actorEmail',
+          'actorName',
+          'proposed',
+          'previous',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.status in ['applied', 'reverted', 'dismissed'] &&
+        data.plantName is string && data.plantName.size() <= 100 &&
+        data.summary is string && data.summary.size() <= 300 &&
+        data.actorEmail is string && data.actorEmail.size() >= 3 && data.actorEmail.size() <= 254 &&
+        data.actorName is string && data.actorName.size() <= 100 &&
+        isValidSettingsPatchMap(data.proposed) &&
+        isValidSettingsPatchMap(data.previous) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
     }
 
     // Approved members: owner manages everyone; a signed-in user may read only their own doc.
@@ -67,7 +201,46 @@ service cloud.firestore {
     // Greenhouse settings revision: approved members may read; owner & controllers may write.
     match /config/settings {
       allow read: if isOwner() || isMember();
-      allow create, update: if canControl();
+      allow create, update: if canControl() && isValidSettingsConfig(request.resource.data);
+      allow delete: if false;
+    }
+
+    // Cloud backup of compacted sensor history & events (survives ephemeral server restarts).
+    match /config/backup {
+      allow read: if isOwner() || isMember();
+      allow create, update: if canControl() && isValidHistoryBackup(request.resource.data);
+      allow delete: if false;
+    }
+
+    // Shared greenhouse reservoir capacities & refill timestamps.
+    match /config/reservoirs {
+      allow read: if isOwner() || isMember();
+      allow create, update: if signedIn()
+        && isValidReservoirConfig(request.resource.data)
+        && canControl();
+      allow delete: if false;
+    }
+
+    // Shared Amy setpoint recommendation audit log.
+    match /amySuggestions/{suggestionId} {
+      allow get: if isValidId(suggestionId) && (isOwner() || isMember());
+      allow list: if isOwner() || isMember();
+      allow create: if signedIn()
+        && isValidId(suggestionId)
+        && isValidAmySuggestion(request.resource.data)
+        && canControl()
+        && request.resource.data.actorEmail == myEmail()
+        && request.resource.data.status in ['applied', 'dismissed']
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.updatedAt == request.time;
+      allow update: if signedIn()
+        && isValidId(suggestionId)
+        && isValidAmySuggestion(request.resource.data)
+        && canControl()
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'updatedAt'])
+        && request.resource.data.createdAt == resource.data.createdAt
+        && request.resource.data.updatedAt == request.time
+        && (isOwner() || (resource.data.status == 'applied' && request.resource.data.status == 'reverted'));
       allow delete: if false;
     }
 

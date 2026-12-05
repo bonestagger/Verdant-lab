@@ -7,12 +7,18 @@ import type {
   UserRole,
   VerifiedUser,
 } from './types';
-import type { EngineState } from './greenhouseEngine';
+import {
+  mergeImportedHistoryAndEvents,
+  validateSettingsPatch,
+  type EngineState,
+} from './greenhouseEngine';
 import {
   fetchAllMembersFromFirestoreWithOwnerToken,
   fetchMemberFromFirestoreWithUserToken,
   loadDeviceConfigFromFirestoreWithOwnerToken,
   loadFirebaseAppletConfig,
+  loadHistoryBackupFromFirestoreWithUserToken,
+  loadSettingsFromFirestoreWithUserToken,
   upsertMemberInFirestoreWithOwnerToken,
   type PersistenceScheduler,
 } from './storage';
@@ -144,7 +150,7 @@ export async function resolveMemberRole(
       void upsertMemberInFirestoreWithOwnerToken(ownerEntry, user.token);
     }
 
-    // Hydrate existing cloud members & device key hash once when owner connects after a fresh restart
+    // Hydrate existing cloud members, device key, settings & history backup once when owner connects after a fresh restart
     if (!ownerHydratedFromFirestore) {
       ownerHydratedFromFirestore = true;
       void (async () => {
@@ -168,6 +174,36 @@ export async function resolveMemberRole(
           if (cloudDevice && !state.deviceKeyHash) {
             state.deviceKeyHash = cloudDevice.keyHash;
             state.deviceKeyCreatedAt = cloudDevice.createdAt;
+            persistence.saveImmediate();
+          }
+        }
+        if (state.settingsRev === 0) {
+          const cloudSettings = await loadSettingsFromFirestoreWithUserToken(
+            user.token,
+          );
+          if (cloudSettings && cloudSettings.rev > state.settingsRev) {
+            const validated = validateSettingsPatch(
+              cloudSettings.values,
+              state.settings,
+            );
+            if (validated.ok) {
+              state.settings = validated.merged;
+              state.settingsRev = cloudSettings.rev;
+              persistence.saveImmediate();
+            }
+          }
+        }
+        const cloudBackup = await loadHistoryBackupFromFirestoreWithUserToken(
+          user.token,
+        );
+        if (cloudBackup) {
+          state.lastCloudBackupAt = cloudBackup.savedAt;
+          const merged = mergeImportedHistoryAndEvents(
+            state,
+            cloudBackup,
+            Date.now(),
+          );
+          if (merged.ok && (merged.addedHistory > 0 || merged.addedEvents > 0)) {
             persistence.saveImmediate();
           }
         }

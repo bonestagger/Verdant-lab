@@ -37,14 +37,13 @@ export function AccessPendingScreen({
   };
 
   return (
-    <div className="min-h-screen gg-grid-bg flex items-center justify-center p-4 sm:p-6">
-      <div className="w-full max-w-md rounded-[20px] border border-slate-200 dark:border-[#232838] bg-white dark:bg-[#12151f] p-6 sm:p-8 shadow-2xl text-center">
-        <div className="inline-flex items-center gap-1.5 font-mono text-[11px] uppercase tracking-wider px-2.5 py-1 rounded-md border border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-[#f59e0b] mb-5">
+    <div className="min-h-screen gg-paper-bg flex items-center justify-center p-4 sm:p-6">
+      <div className="w-full max-w-md rounded-md border border-[#DCD8CE] dark:border-[#2B2F2B] bg-[#F6F4EF] dark:bg-[#1C1F1C] p-7 sm:p-9 text-center">
+        <div className="inline-flex items-center gap-1.5 text-xs font-medium text-[#9A5B25] dark:text-[#C99053] mb-5">
           <Lock className="w-3.5 h-3.5" />
           <span>Access pending</span>
         </div>
 
-        {/* User Google photo + name + email */}
         <div className="flex flex-col items-center">
           {user.photoURL && !imgFailed ? (
             <img
@@ -52,23 +51,23 @@ export function AccessPendingScreen({
               alt={displayName}
               referrerPolicy="no-referrer"
               onError={() => setImgFailed(true)}
-              className="h-16 w-16 rounded-full border-2 border-slate-200 dark:border-[#2c334a] object-cover shadow-md"
+              className="h-14 w-14 rounded-md border border-[#DCD8CE] dark:border-[#2B2F2B] object-cover"
             />
           ) : (
-            <div className="h-16 w-16 rounded-full bg-slate-200 dark:bg-[#181c29] border-2 border-slate-300 dark:border-[#2c334a] flex items-center justify-center font-mono text-xl font-bold text-slate-800 dark:text-[#f3f5f9]">
+            <div className="h-14 w-14 rounded-md bg-[#EFECE6] dark:bg-[#141614] border border-[#DCD8CE] dark:border-[#2B2F2B] flex items-center justify-center font-mono text-lg font-semibold text-[#1C1F1C] dark:text-[#EAE6DF]">
               {initial}
             </div>
           )}
 
-          <h1 className="mt-3 text-lg font-bold text-slate-900 dark:text-[#f3f5f9]">
+          <h1 className="mt-3 font-serif-editorial text-xl font-medium text-[#1C1F1C] dark:text-[#EAE6DF]">
             {displayName}
           </h1>
-          <div className="mt-0.5 font-mono text-xs text-slate-500 dark:text-[#8d95a8] break-all">
+          <div className="mt-0.5 font-mono text-xs text-[#686D66] dark:text-[#8F948C] break-all">
             {email}
           </div>
         </div>
 
-        <p className="mt-4 text-sm text-slate-600 dark:text-[#8d95a8] leading-relaxed">
+        <p className="mt-4 text-sm text-[#686D66] dark:text-[#8F948C] leading-relaxed">
           Ask the owner of this greenhouse to add this email address.
         </p>
 
@@ -76,12 +75,12 @@ export function AccessPendingScreen({
           <button
             type="button"
             onClick={() => void handleCopyEmail()}
-            className="w-full min-h-[44px] px-4 rounded-xl font-semibold text-sm flex items-center justify-center gap-2 transition-colors cursor-pointer bg-[#0f172a] text-white hover:bg-slate-800 dark:bg-[#eef1f5] dark:text-[#0a0c14] dark:hover:bg-white focus:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400"
+            className="w-full min-h-[42px] px-4 rounded-md font-medium text-sm flex items-center justify-center gap-2 transition-colors cursor-pointer bg-[#2A4734] text-[#F6F4EF] hover:bg-[#213829] dark:bg-[#7E9E87] dark:text-[#141614] dark:hover:bg-[#90B099]"
           >
             {copied ? (
               <>
-                <Check className="w-4 h-4 text-emerald-500" />
-                <span>Email copied!</span>
+                <Check className="w-4 h-4" />
+                <span>Email copied</span>
               </>
             ) : (
               <>
@@ -94,16 +93,16 @@ export function AccessPendingScreen({
           <button
             type="button"
             onClick={onStartDemo}
-            className="w-full min-h-[44px] px-4 rounded-xl text-xs font-medium flex items-center justify-center gap-2 transition-colors cursor-pointer border border-slate-200 dark:border-[#232838] bg-slate-50 dark:bg-[#181c29] text-slate-800 dark:text-[#f3f5f9] hover:border-slate-300 dark:hover:border-[#37405a]"
+            className="w-full min-h-[40px] px-4 rounded-md text-xs font-medium flex items-center justify-center gap-2 transition-colors cursor-pointer border border-[#DCD8CE] dark:border-[#2B2F2B] bg-[#EFECE6] dark:bg-[#141614] text-[#1C1F1C] dark:text-[#EAE6DF] hover:border-[#2A4734] dark:hover:border-[#7E9E87]"
           >
-            <Play className="w-3.5 h-3.5 text-sky-500 dark:text-[#38bdf8]" />
+            <Play className="w-3.5 h-3.5 text-[#5C615B] dark:text-[#8F948C]" />
             <span>Try Demo mode</span>
           </button>
 
           <button
             type="button"
             onClick={onSignOut}
-            className="w-full min-h-[44px] px-4 rounded-xl text-xs font-medium flex items-center justify-center gap-2 transition-colors cursor-pointer text-rose-600 dark:text-[#f87171] hover:bg-rose-500/10"
+            className="w-full min-h-[40px] px-4 rounded-md text-xs font-medium flex items-center justify-center gap-2 transition-colors cursor-pointer text-[#9E332B] dark:text-[#D4726A] hover:bg-[#EFECE6] dark:hover:bg-[#141614]"
           >
             <LogOut className="w-3.5 h-3.5" />
             <span>Sign out</span>

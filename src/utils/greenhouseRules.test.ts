@@ -1,22 +1,37 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  DEFAULT_RESERVOIR_CONFIG,
   DEFAULT_SETTINGS,
   STAGE_PROFILES,
+  clampReservoirConfig,
+  classifyEventCategory,
   compactReadingsForStorage,
   computeHealthScore,
+  computePumpUsage,
+  computeReservoirEstimates,
   computeSixHourSummary,
+  evaluateCalibrationDelta,
   extractSuggestedSettings,
   findActiveStageProfile,
+  formatDaysRemaining,
+  formatSettingDelta,
+  formatSettingValue,
   formatSoilLabel,
   formatTempValue,
   formatUptime,
+  formatVolumeMl,
   getChangedSettingsKeys,
   historyPointsToCsv,
   isLightSensorStuck,
+  mapEventsToChartMarkers,
+  parsePumpRunFromEventText,
   parseSettingsJson,
   parseTelemetryJson,
+  prepareSetpointProposal,
   readingsToCsv,
+  sanitizeSettingsPatch,
+  summarizeProposalRationale,
   validateSettings,
 } from './greenhouseRules';
 
@@ -342,4 +357,382 @@ test('computeSixHourSummary, formatters, temperature conversion, and CSV export'
   ]);
   assert.ok(histCsv.startsWith('time,temp,hum,soil,light\n'));
   assert.ok(histCsv.includes(',24.2,61.5,44,58'));
+});
+
+test('parsePumpRunFromEventText, computePumpUsage, formatVolumeMl, and evaluateCalibrationDelta', () => {
+  assert.deepEqual(parsePumpRunFromEventText('Watering 5 s (soil 31%)'), {
+    kind: 'water',
+    seconds: 5,
+    isCommandEcho: false,
+  });
+  assert.deepEqual(parsePumpRunFromEventText('Manual watering for 4 s'), {
+    kind: 'water',
+    seconds: 4,
+    isCommandEcho: false,
+  });
+  assert.deepEqual(parsePumpRunFromEventText('Water 4 s sent by Sidhant'), {
+    kind: 'water',
+    seconds: 4,
+    isCommandEcho: true,
+  });
+  assert.deepEqual(parsePumpRunFromEventText('Fertiliser given for 2 s'), {
+    kind: 'fert',
+    seconds: 2,
+    isCommandEcho: false,
+  });
+  assert.deepEqual(parsePumpRunFromEventText('Fertiliser 3 s sent by Sidhant'), {
+    kind: 'fert',
+    seconds: 3,
+    isCommandEcho: true,
+  });
+  assert.equal(parsePumpRunFromEventText('Lid opened (temp 31 C)'), null);
+
+  const now = 1_790_000_000_000;
+  const usage = computePumpUsage(
+    [
+      // Paired command echo + ESP32 execution within 20 s -> should count once (4 s)
+      {
+        id: 'c1',
+        tsMs: now - 60_000,
+        text: 'Water 4 s sent by Sidhant',
+        isAlert: false,
+        read: true,
+        source: 'app',
+      },
+      {
+        id: 'e1',
+        tsMs: now - 55_000,
+        text: 'Manual watering for 4 s',
+        isAlert: false,
+        read: true,
+        source: 'device',
+      },
+      // Auto watering today (5 s)
+      {
+        id: 'e2',
+        tsMs: now - 2 * 3600_000,
+        text: 'Watering 5 s (soil 32%)',
+        isAlert: false,
+        read: true,
+        source: 'device',
+      },
+      // Fertiliser 3 days ago (2 s) -> included in 7d, excluded from today
+      {
+        id: 'e3',
+        tsMs: now - 3 * 24 * 3600_000,
+        text: 'Fertiliser given for 2 s',
+        isAlert: false,
+        read: true,
+        source: 'device',
+      },
+      // Older than 7 days -> excluded from today & week, included in allTime
+      {
+        id: 'e4',
+        tsMs: now - 9 * 24 * 3600_000,
+        text: 'Watering 10 s (soil 28%)',
+        isAlert: false,
+        read: true,
+        source: 'device',
+      },
+    ],
+    { waterMlPerSec: 25, fertMlPerSec: 6 },
+    now,
+  );
+
+  assert.equal(usage.today.waterRuns, 2);
+  assert.equal(usage.today.waterSeconds, 9);
+  assert.equal(usage.today.waterMl, 225);
+  assert.equal(usage.today.fertRuns, 0);
+
+  assert.equal(usage.week.waterRuns, 2);
+  assert.equal(usage.week.waterSeconds, 9);
+  assert.equal(usage.week.fertRuns, 1);
+  assert.equal(usage.week.fertSeconds, 2);
+  assert.equal(usage.week.fertMl, 12);
+
+  assert.equal(usage.allTime.waterRuns, 3);
+  assert.equal(usage.allTime.waterSeconds, 19);
+  assert.equal(usage.allTime.waterMl, 475);
+
+  assert.equal(formatVolumeMl(0), '0 mL');
+  assert.equal(formatVolumeMl(450), '450 mL');
+  assert.equal(formatVolumeMl(1250), '1.25 L');
+  assert.equal(formatVolumeMl(2000), '2 L');
+
+  const okDry = evaluateCalibrationDelta('soilDry', 3200, 3000, 1400);
+  assert.equal(okDry.valid, true);
+  assert.equal(okDry.delta, 1800);
+
+  const tooClose = evaluateCalibrationDelta('soilWet', 3000, 3200, 1400);
+  assert.equal(tooClose.valid, false);
+  assert.equal(tooClose.delta, 200);
+});
+
+test('classifyEventCategory & mapEventsToChartMarkers group overlapping events and respect category filters', () => {
+  assert.equal(
+    classifyEventCategory({ text: 'Watering 5 s (soil 33%)', isAlert: false }),
+    'water',
+  );
+  assert.equal(
+    classifyEventCategory({ text: 'Fertiliser given for 2 s', isAlert: false }),
+    'fert',
+  );
+  assert.equal(
+    classifyEventCategory({ text: 'Lid opened (30.5C, 76% humidity)', isAlert: false }),
+    'vent',
+  );
+  assert.equal(
+    classifyEventCategory({ text: 'ALERT: water tank is EMPTY', isAlert: true }),
+    'alert',
+  );
+  assert.equal(
+    classifyEventCategory({ text: 'Settings updated from the website', isAlert: false }),
+    'system',
+  );
+
+  const base = 1_790_000_000_000;
+  const series = [
+    { tsMs: base - 3600_000 },
+    { tsMs: base - 1800_000 },
+    { tsMs: base },
+  ];
+  const events = [
+    {
+      id: 'e1',
+      tsMs: base - 1810_000,
+      text: 'Watering 5 s (soil 33%)',
+      isAlert: false,
+      read: true,
+      source: 'device' as const,
+    },
+    {
+      id: 'e2',
+      tsMs: base - 1790_000,
+      text: 'ALERT: high humidity spike',
+      isAlert: true,
+      read: false,
+      source: 'device' as const,
+    },
+    {
+      id: 'e3',
+      tsMs: base - 10_000,
+      text: 'Lid opened (31C)',
+      isAlert: false,
+      read: true,
+      source: 'device' as const,
+    },
+    {
+      id: 'e4',
+      tsMs: base - 10_000,
+      text: 'Settings updated from the website',
+      isAlert: false,
+      read: true,
+      source: 'app' as const,
+    },
+  ];
+
+  const markers = mapEventsToChartMarkers(series, events, {
+    water: true,
+    fert: true,
+    vent: true,
+    alert: true,
+  });
+  assert.equal(markers.length, 2);
+  // e1 & e2 both snap to index 1, and alert takes priority over water
+  assert.equal(markers[0].index, 1);
+  assert.equal(markers[0].primaryCategory, 'alert');
+  assert.equal(markers[0].events.length, 2);
+  // e3 snaps to index 2; e4 is system so excluded
+  assert.equal(markers[1].index, 2);
+  assert.equal(markers[1].primaryCategory, 'vent');
+
+  // Disabling alerts leaves only water at index 1
+  const noAlerts = mapEventsToChartMarkers(series, events, {
+    water: true,
+    fert: true,
+    vent: false,
+    alert: false,
+  });
+  assert.equal(noAlerts.length, 1);
+  assert.equal(noAlerts[0].primaryCategory, 'water');
+  assert.equal(noAlerts[0].events.length, 1);
+});
+
+test('computeReservoirEstimates tracks volume since refill, schedule fallback, and hardware float-switch override', () => {
+  const clamped = clampReservoirConfig({
+    waterCapacityMl: 999999,
+    fertCapacityMl: 10,
+    waterRefilledAtMs: -50,
+    fertRefilledAtMs: 1000,
+  });
+  assert.equal(clamped.waterCapacityMl, 50000);
+  assert.equal(clamped.fertCapacityMl, 50);
+  assert.equal(clamped.waterRefilledAtMs, 0);
+  assert.equal(clamped.fertRefilledAtMs, 1000);
+
+  const now = 1_790_000_000_000;
+  const refillTime = now - 2 * 86_400_000;
+  const events = [
+    // Before water refill -> ignored for remaining volume, still counts in 7-day burn rate
+    {
+      id: 'w-old',
+      tsMs: now - 4 * 86_400_000,
+      text: 'Watering 10 s (soil 31%)',
+      isAlert: false,
+      read: true,
+      source: 'device' as const,
+    },
+    // After water refill -> 2 runs x 5s x 20 mL/s = 200 mL consumed since refill
+    {
+      id: 'w-1',
+      tsMs: now - 36 * 3600_000,
+      text: 'Watering 5 s (soil 32%)',
+      isAlert: false,
+      read: true,
+      source: 'device' as const,
+    },
+    {
+      id: 'w-2',
+      tsMs: now - 12 * 3600_000,
+      text: 'Manual watering for 5 s',
+      isAlert: false,
+      read: true,
+      source: 'device' as const,
+    },
+  ];
+
+  const est = computeReservoirEstimates({
+    events,
+    config: {
+      ...DEFAULT_RESERVOIR_CONFIG,
+      waterCapacityMl: 1000,
+      fertCapacityMl: 500,
+      waterRefilledAtMs: refillTime,
+      fertRefilledAtMs: refillTime,
+    },
+    flowRates: { waterMlPerSec: 20, fertMlPerSec: 5 },
+    settings: { ...DEFAULT_SETTINGS, fertSeconds: 2, fertEveryHours: 168 },
+    waterTankOk: true,
+    fertTankOk: true,
+    nowMs: now,
+  });
+
+  assert.equal(est.water.usedSinceRefillMl, 200);
+  assert.equal(est.water.remainingMl, 800);
+  assert.equal(est.water.remainingPct, 80);
+  assert.equal(est.water.burnSource, 'history');
+  assert.equal(est.water.status, 'ok');
+  assert.ok(est.water.daysRemaining !== null && est.water.daysRemaining > 0);
+
+  // Fertiliser has 0 runs -> falls back to schedule (2s * 5mL/s / 7 days)
+  assert.equal(est.fert.burnSource, 'schedule');
+  assert.equal(est.fert.remainingMl, 500);
+  assert.ok(est.fert.daysRemaining !== null && est.fert.daysRemaining > 100);
+
+  // Hardware float switch empty MUST override software estimate
+  const estEmptyHardware = computeReservoirEstimates({
+    events,
+    config: {
+      ...DEFAULT_RESERVOIR_CONFIG,
+      waterCapacityMl: 2000,
+      waterRefilledAtMs: refillTime,
+    },
+    flowRates: { waterMlPerSec: 20, fertMlPerSec: 5 },
+    settings: DEFAULT_SETTINGS,
+    waterTankOk: false,
+    fertTankOk: true,
+    nowMs: now,
+  });
+  assert.equal(estEmptyHardware.water.status, 'empty-sensor');
+  assert.equal(estEmptyHardware.water.remainingMl, 0);
+  assert.equal(estEmptyHardware.water.remainingPct, 0);
+  assert.equal(estEmptyHardware.water.daysRemaining, 0);
+
+  assert.equal(formatDaysRemaining(null), '—');
+  assert.equal(formatDaysRemaining(0), '0 d');
+  assert.equal(formatDaysRemaining(0.5), '< 1 d');
+  assert.equal(formatDaysRemaining(4.2), '~4.2 d');
+  assert.equal(formatDaysRemaining(14.7), '~15 d');
+});
+
+test('sanitizeSettingsPatch clamps ranges, rounds fertiliser intervals to days, and strips invalid keys', () => {
+  const cleaned = sanitizeSettingsPatch(
+    {
+      tempOpenC: 99,
+      waterSeconds: 14,
+      fertEveryHours: 100,
+      soilDryPct: 42.4,
+      bogusKey: 123,
+      humOpenPct: Number.NaN,
+    },
+    10,
+  );
+  assert.deepEqual(cleaned, {
+    tempOpenC: 45,
+    waterSeconds: 10,
+    fertEveryHours: 96,
+    soilDryPct: 42,
+  });
+});
+
+test('prepareSetpointProposal strips no-ops, auto-pairs single-sided hysteresis, formats C/F diffs, and catches explicit conflicts', () => {
+  // Single-sided tempOpenC below current tempCloseC (27) should auto-pair tempCloseC = 24
+  const paired = prepareSetpointProposal({
+    rawPatch: {
+      tempOpenC: 26,
+      soilDryPct: DEFAULT_SETTINGS.soilDryPct, // unchanged -> stripped
+      humOpenPct: 72, // within 5% of default humClosePct (70) -> auto-pairs humClosePct = 64
+    },
+    currentSettings: DEFAULT_SETTINGS,
+    tempUnit: 'C',
+  });
+  assert.equal(paired.isValid, true);
+  assert.equal(paired.autoAdjustedHysteresis, true);
+  assert.equal(paired.proposed.soilDryPct, undefined);
+  assert.equal(paired.proposed.tempOpenC, 26);
+  assert.equal(paired.proposed.tempCloseC, 24);
+  assert.equal(paired.proposed.humOpenPct, 72);
+  assert.equal(paired.proposed.humClosePct, 64);
+  assert.equal(paired.previous.tempOpenC, DEFAULT_SETTINGS.tempOpenC);
+  assert.equal(paired.previous.tempCloseC, DEFAULT_SETTINGS.tempCloseC);
+
+  const tempRow = paired.rows.find((r) => r.key === 'tempOpenC')!;
+  assert.equal(tempRow.currentFormatted, '30 °C');
+  assert.equal(tempRow.proposedFormatted, '26 °C');
+  assert.equal(tempRow.deltaFormatted, '−4 °C');
+
+  // Fahrenheit display formatting & delta
+  const fahr = prepareSetpointProposal({
+    rawPatch: { tempOpenC: 28, tempCloseC: 25, fertEveryHours: 240 },
+    currentSettings: DEFAULT_SETTINGS,
+    tempUnit: 'F',
+  });
+  assert.equal(fahr.isValid, true);
+  assert.equal(fahr.autoAdjustedHysteresis, false);
+  const fahrTempRow = fahr.rows.find((r) => r.key === 'tempOpenC')!;
+  assert.equal(fahrTempRow.currentFormatted, '86 °F');
+  assert.equal(fahrTempRow.proposedFormatted, '82 °F');
+  assert.equal(fahrTempRow.deltaFormatted, '−4 °F');
+  assert.equal(formatSettingValue('fertEveryHours', 240, 'F'), '10 days');
+  assert.equal(formatSettingDelta('fertEveryHours', 168, 240, 'F'), '+3 d');
+
+  // Explicit conflicting pair must remain invalid
+  const invalid = prepareSetpointProposal({
+    rawPatch: { tempOpenC: 25, tempCloseC: 26 },
+    currentSettings: DEFAULT_SETTINGS,
+    tempUnit: 'C',
+  });
+  assert.equal(invalid.isValid, false);
+  assert.ok(invalid.validationErrors.length > 0);
+});
+
+test('summarizeProposalRationale strips markdown and extracts concise first sentence', () => {
+  const summary = summarizeProposalRationale(
+    '**Cooler venting** helps Sweet Basil stay crisp in warm afternoons. I lowered open/close thresholds by 2°C.',
+  );
+  assert.equal(
+    summary,
+    'Cooler venting helps Sweet Basil stay crisp in warm afternoons.',
+  );
+  assert.equal(summarizeProposalRationale('   '), 'Amy setpoint recommendation');
 });

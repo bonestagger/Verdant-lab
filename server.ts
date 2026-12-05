@@ -9,13 +9,16 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import {
   applyClientSettingsUpdate,
+  buildCompactedCloudBackup,
+  buildFullJsonBackup,
   buildStateResponse,
   checkOfflineTransition,
-  checkTwoMinuteOfflineWatchdog,
+  countHistoryPoints,
   createEngineState,
   enqueueCommand,
   generateDeviceKey,
   handleDeviceSync,
+  mergeImportedHistoryAndEvents,
   queryHistory,
   validateDeviceSyncBody,
   verifyDeviceKey,
@@ -23,8 +26,10 @@ import {
 import {
   PersistenceScheduler,
   deleteMemberInFirestoreWithOwnerToken,
+  loadHistoryBackupFromFirestoreWithUserToken,
   loadPersistedDiskState,
   saveDeviceConfigInFirestoreWithOwnerToken,
+  saveHistoryBackupInFirestoreWithUserToken,
   saveSettingsInFirestoreWithUserToken,
   upsertMemberInFirestoreWithOwnerToken,
 } from './server/storage';
@@ -35,8 +40,7 @@ import {
   getConfiguredOwnerEmail,
   resolveMemberRole,
 } from './server/auth';
-import { runAmyChat, runLeafPhotoCheck } from './server/amy';
-import { TelegramNotifier } from './server/telegram';
+import { runAmyChat } from './server/amy';
 import type { MemberEntry } from './server/types';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -53,10 +57,12 @@ async function startServer(): Promise<void> {
   // Required by Section 9.1 (Cloud Run / reverse proxy IP extraction)
   app.set('trust proxy', 1);
 
-  // Standard security headers (same-origin-allow-popups keeps Google Sign-In popup working)
+  // Standard security headers (allow AI Studio iframe preview & Google Sign-In popups)
   app.use(
     helmet({
       contentSecurityPolicy: false,
+      frameguard: false,
+      crossOriginResourcePolicy: false,
       crossOriginOpenerPolicy: { policy: 'same-origin-allow-popups' },
     }),
   );
@@ -65,7 +71,6 @@ async function startServer(): Promise<void> {
   const persisted = loadPersistedDiskState();
   const state = createEngineState(persisted);
   const persistence = new PersistenceScheduler(state);
-  const telegramNotifier = new TelegramNotifier();
 
   // Rate limiters (Section 9.6)
   const deviceSyncLimiter = new SlidingWindowLimiter(5, 1_000); // 5 req/s per IP
@@ -95,7 +100,7 @@ async function startServer(): Promise<void> {
 
   const json8kb = express.json({ limit: '8kb' });
   const json100kb = express.json({ limit: '100kb' });
-  const json8mb = express.json({ limit: '8mb' });
+  const json2mb = express.json({ limit: '2mb' });
 
   // 1. Public health check (no auth, reveals only ok + unix seconds)
   app.get('/api/health', (_req: Request, res: Response) => {
@@ -135,18 +140,6 @@ async function startServer(): Promise<void> {
       }
       if (result.historyFlushed) {
         persistence.markHistoryDirty();
-      }
-
-      // Optional Telegram alerts (never block or fail the device sync)
-      if (result.returnedAfterTwoMinOffline) {
-        void telegramNotifier.onBackOnline(syncNowMs);
-      }
-      if (result.faultTransition) {
-        void telegramNotifier.onFaultTransition(
-          result.faultTransition.prev,
-          result.faultTransition.next,
-          syncNowMs,
-        );
       }
 
       res.json(result.reply);
@@ -386,21 +379,95 @@ async function startServer(): Promise<void> {
     },
   );
 
-  // 9b. Optional Telegram phone alerts status & test (owner only; never returns secrets)
-  app.get('/api/notify', requireOwner, (_req: AuthedRequest, res: Response) => {
-    res.json({ telegram: telegramNotifier.isConfigured() });
+  // 9b. Cloud & JSON Backup / Restore (keeps history & events safe across ephemeral restarts)
+  app.get(
+    '/api/backup/status',
+    requireMember,
+    (_req: AuthedRequest, res: Response) => {
+      res.json({
+        historyPointsCount: countHistoryPoints(state),
+        eventsCount: state.events.length,
+        lastCloudBackupAt: state.lastCloudBackupAt,
+      });
+    },
+  );
+
+  app.get('/api/backup', requireOwner, (_req: AuthedRequest, res: Response) => {
+    res.json(buildFullJsonBackup(state, Date.now()));
   });
 
   app.post(
-    '/api/notify/test',
+    '/api/backup/import',
     requireOwner,
-    async (_req: AuthedRequest, res: Response) => {
-      const result = await telegramNotifier.sendTestMessage();
-      if (!result.ok) {
-        res.status(result.status).json({ error: result.error });
+    json2mb,
+    (req: AuthedRequest, res: Response) => {
+      const merged = mergeImportedHistoryAndEvents(state, req.body, Date.now());
+      if (!merged.ok) {
+        res.status(400).json({ error: merged.error });
         return;
       }
-      res.json({ ok: true });
+      persistence.saveImmediate();
+      res.json(merged);
+    },
+  );
+
+  app.post(
+    '/api/backup/cloud',
+    requireController,
+    async (req: AuthedRequest, res: Response) => {
+      const member = req.member!;
+      const snapshot = buildCompactedCloudBackup(state, Date.now());
+      const result = await saveHistoryBackupInFirestoreWithUserToken(
+        snapshot,
+        member.token,
+      );
+      if (!result.ok) {
+        res.status(502).json({ error: result.error });
+        return;
+      }
+      state.lastCloudBackupAt = snapshot.savedAt;
+      res.json({
+        ok: true,
+        savedAt: snapshot.savedAt,
+        historyCount: snapshot.history.length,
+        eventCount: snapshot.events.length,
+      });
+    },
+  );
+
+  app.post(
+    '/api/backup/cloud/restore',
+    requireOwner,
+    async (req: AuthedRequest, res: Response) => {
+      const owner = req.member!;
+      const cloudBackup = await loadHistoryBackupFromFirestoreWithUserToken(
+        owner.token,
+      );
+      if (!cloudBackup) {
+        res
+          .status(404)
+          .json({ error: 'No cloud backup found in Firestore yet.' });
+        return;
+      }
+      const merged = mergeImportedHistoryAndEvents(
+        state,
+        cloudBackup,
+        Date.now(),
+      );
+      if (!merged.ok) {
+        res.status(400).json({ error: merged.error });
+        return;
+      }
+      state.lastCloudBackupAt = cloudBackup.savedAt;
+      persistence.saveImmediate();
+      res.json({
+        ok: true,
+        savedAt: cloudBackup.savedAt,
+        addedHistory: merged.addedHistory,
+        addedEvents: merged.addedEvents,
+        totalHistory: merged.totalHistory,
+        totalEvents: merged.totalEvents,
+      });
     },
   );
 
@@ -472,64 +539,7 @@ async function startServer(): Promise<void> {
     },
   );
 
-  // 11. Leaf photo check (8 MB body limit, 10 req/min per person)
-  app.post(
-    '/api/ai/analyze-plant',
-    requireMember,
-    json8mb,
-    async (req: AuthedRequest, res: Response) => {
-      const member = req.member!;
-      if (!aiLimiter.allow(member.email)) {
-        res
-          .status(429)
-          .json({ error: 'Too many AI requests. Slow down a little.' });
-        return;
-      }
-
-      const body =
-        req.body && typeof req.body === 'object' && !Array.isArray(req.body)
-          ? (req.body as Record<string, unknown>)
-          : null;
-      if (
-        !body ||
-        typeof body.imageBase64 !== 'string' ||
-        body.imageBase64.length < 32
-      ) {
-        res.status(400).json({ error: 'Please pick a plant photo first.' });
-        return;
-      }
-
-      const mimeType =
-        typeof body.mimeType === 'string' &&
-        body.mimeType.startsWith('image/') &&
-        body.mimeType.length <= 40
-          ? body.mimeType
-          : 'image/jpeg';
-      const plantName =
-        typeof body.plantName === 'string' ? body.plantName.slice(0, 100) : '';
-      const activeStageName =
-        typeof body.activeStageName === 'string'
-          ? body.activeStageName.slice(0, 60)
-          : null;
-
-      const result = await runLeafPhotoCheck({
-        state,
-        member,
-        imageBase64: body.imageBase64,
-        mimeType,
-        plantName,
-        activeStageName,
-      });
-
-      if (!result.ok) {
-        res.status(result.status).json({ error: result.error });
-        return;
-      }
-      res.json(result.result);
-    },
-  );
-
-  // 12. Anything else under /api/* is 404 (Section 9.1)
+  // 11. Anything else under /api/* is 404 (Section 9.1)
   app.all('/api/*', (_req: Request, res: Response) => {
     res.status(404).json({ error: 'not_found' });
   });
@@ -566,14 +576,6 @@ async function startServer(): Promise<void> {
     }
   }, 1_000);
 
-  // Server 15-second watchdog for 2-minute offline Telegram alerts (Section 9.4b)
-  const telegramWatchdogTimer = setInterval(() => {
-    const nowMs = Date.now();
-    if (checkTwoMinuteOfflineWatchdog(state, nowMs)) {
-      void telegramNotifier.onOfflineTwoMin(nowMs);
-    }
-  }, 15_000);
-
   // Serve built React app in production or Vite middleware in dev
   if (isProduction) {
     const distPath = path.resolve(__dirname, 'dist');
@@ -597,7 +599,6 @@ async function startServer(): Promise<void> {
   // Flush history and events cleanly on shutdown (Section 12)
   const shutdown = () => {
     clearInterval(offlineCheckTimer);
-    clearInterval(telegramWatchdogTimer);
     persistence.flushOnShutdown();
     server.close(() => {
       process.exit(0);

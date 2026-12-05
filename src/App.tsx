@@ -1,15 +1,18 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Loader2 } from 'lucide-react';
 import type {
+  AmySuggestionRecord,
   ChatMessage,
   CommandPayload,
   ConnectionStatus,
   DeviceStatusInfo,
-  EditableSettingKey,
   EventItem,
   FaultCode,
+  PumpFlowRates,
+  ReservoirConfig,
   ServerStatePayload,
   Settings,
+  SettingsPatch,
   StageProfile,
   StoredReading,
   TabId,
@@ -21,30 +24,41 @@ import type {
 import {
   DEFAULT_SETTINGS,
   FAULT_INFO,
+  clampReservoirConfig,
   compactReadingsForStorage,
+  computeReservoirEstimates,
   findActiveStageProfile,
+  formatVolumeMl,
   parseFaultCode,
   resolveTimestampMs,
 } from './utils/greenhouseRules';
 import {
   loadAlertSoundEnabled,
+  loadAmySuggestions,
   loadBrowserNotificationsEnabled,
   loadChatHistory,
   loadCustomStages,
   loadNotificationsEnabled,
   loadPlantName,
+  loadPumpFlowRates,
+  loadPumpHoldToConfirm,
   loadReadAlertIds,
+  loadReservoirConfig,
   loadTempUnit,
   loadThemePreference,
   loadVoiceSettings,
   purgeLegacyStorage,
   saveAlertSoundEnabled,
+  saveAmySuggestions,
   saveBrowserNotificationsEnabled,
   saveChatHistory,
   saveCustomStages,
   saveNotificationsEnabled,
   savePlantName,
+  savePumpFlowRates,
+  savePumpHoldToConfirm,
   saveReadAlertIds,
+  saveReservoirConfig,
   saveTempUnit,
   saveThemePreference,
   saveVoiceSettings,
@@ -63,10 +77,19 @@ import {
   ApiError,
   fetchState,
   registerApiHandlers,
+  saveCloudBackup,
   saveDeviceSettings,
   sendDeviceCommand,
 } from './lib/apiClient';
-import { loadUserPreferences, saveUserPreferences } from './lib/firestoreData';
+import {
+  createAmySuggestionInCloud,
+  loadUserPreferences,
+  saveReservoirConfigToCloud,
+  saveUserPreferences,
+  subscribeAmySuggestions,
+  subscribeReservoirConfig,
+  updateAmySuggestionStatusInCloud,
+} from './lib/firestoreData';
 import { LoginScreen } from './components/LoginScreen';
 import { AccessPendingScreen } from './components/AccessPendingScreen';
 import { OwnerNotConfiguredScreen } from './components/OwnerNotConfiguredScreen';
@@ -128,7 +151,7 @@ function computeEffectiveDark(pref: ThemePreference): boolean {
   if (typeof window !== 'undefined' && window.matchMedia) {
     return window.matchMedia('(prefers-color-scheme: dark)').matches;
   }
-  return true;
+  return false;
 }
 
 export default function App() {
@@ -160,6 +183,15 @@ export default function App() {
   const [customStages, setCustomStages] = useState<StageProfile[]>(() =>
     loadCustomStages(),
   );
+  const [pumpFlowRates, setPumpFlowRates] = useState<PumpFlowRates>(() =>
+    loadPumpFlowRates(),
+  );
+  const [pumpHoldToConfirm, setPumpHoldToConfirm] = useState<boolean>(() =>
+    loadPumpHoldToConfirm(),
+  );
+  const [reservoirConfig, setReservoirConfig] = useState<ReservoirConfig>(() =>
+    loadReservoirConfig(),
+  );
 
   // Live server state & Demo state
   const [deviceStatus, setDeviceStatus] = useState<DeviceStatusInfo | null>(
@@ -185,6 +217,9 @@ export default function App() {
   const [chatMessages, setChatMessages] = useState<ChatMessage[]>(() =>
     loadChatHistory(),
   );
+  const [amySuggestions, setAmySuggestions] = useState<AmySuggestionRecord[]>(
+    () => loadAmySuggestions(),
+  );
   const [amyOpen, setAmyOpen] = useState(false);
   const [queuedAmyPrompt, setQueuedAmyPrompt] = useState<{
     id: number;
@@ -193,12 +228,21 @@ export default function App() {
 
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsSection, setSettingsSection] = useState<
-    'profile' | 'device' | 'access' | undefined
+    'preferences' | 'device' | 'access' | undefined
   >(undefined);
+  const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
   const [buildGuideOpen, setBuildGuideOpen] = useState(false);
 
   const [toastMsg, setToastMsg] = useState<string | null>(null);
   const [pumpCooldownUntilMs, setPumpCooldownUntilMs] = useState<number>(0);
+  const [activePumpRuns, setActivePumpRuns] = useState<{
+    water: { startedAtMs: number; durationMs: number; confirmed: boolean } | null;
+    fert: { startedAtMs: number; durationMs: number; confirmed: boolean } | null;
+  }>({ water: null, fert: null });
+  const [optimisticLid, setOptimisticLid] = useState<{
+    state: 'open' | 'closed';
+    expiresAtMs: number;
+  } | null>(null);
 
   const demoRef = useRef<DemoEngineState>(createInitialDemoState());
   const toastTimerRef = useRef<number | null>(null);
@@ -223,7 +267,6 @@ export default function App() {
   const activeFirstName = demoActive ? 'demo' : auth.firstName;
   const activePhotoURL = demoActive ? null : auth.user?.photoURL ?? null;
 
-  // Purge any legacy v2 localStorage caches on startup
   useEffect(() => {
     purgeLegacyStorage();
   }, []);
@@ -234,7 +277,7 @@ export default function App() {
     toastTimerRef.current = window.setTimeout(() => setToastMsg(null), 3400);
   }, []);
 
-  // Theme management (dark default, light, or system)
+  // Theme management (light editorial default, warm dark mode, or system)
   useEffect(() => {
     saveThemePreference(themePref);
     const apply = () => {
@@ -277,6 +320,18 @@ export default function App() {
   }, [customStages]);
 
   useEffect(() => {
+    savePumpFlowRates(pumpFlowRates);
+  }, [pumpFlowRates]);
+
+  useEffect(() => {
+    savePumpHoldToConfirm(pumpHoldToConfirm);
+  }, [pumpHoldToConfirm]);
+
+  useEffect(() => {
+    saveReservoirConfig(reservoirConfig);
+  }, [reservoirConfig]);
+
+  useEffect(() => {
     savePlantName(plantName);
   }, [plantName]);
 
@@ -284,7 +339,10 @@ export default function App() {
     saveChatHistory(chatMessages);
   }, [chatMessages]);
 
-  // 1-second clock for live "last updated" and 15-second offline evaluation
+  useEffect(() => {
+    saveAmySuggestions(amySuggestions);
+  }, [amySuggestions]);
+
   useEffect(() => {
     const id = window.setInterval(() => setNowTickMs(Date.now()), 1000);
     return () => window.clearInterval(id);
@@ -310,6 +368,7 @@ export default function App() {
         setLastUpdatedMs(null);
         setServerUnreachable(false);
         setSettingsOpen(false);
+        setDiagnosticsOpen(false);
         setBuildGuideOpen(false);
         setAmyOpen(false);
         setDemoActive(false);
@@ -325,7 +384,6 @@ export default function App() {
     [auth, showToast],
   );
 
-  // Wire global API 401 & 429 handlers
   useEffect(() => {
     return registerApiHandlers({
       onUnauthorized: () => {
@@ -361,6 +419,12 @@ export default function App() {
           if (Array.isArray(cloudPrefs.customStages)) {
             setCustomStages(cloudPrefs.customStages);
           }
+          if (cloudPrefs.pumpFlowRates) {
+            setPumpFlowRates(cloudPrefs.pumpFlowRates);
+          }
+          if (typeof cloudPrefs.pumpHoldToConfirm === 'boolean') {
+            setPumpHoldToConfirm(cloudPrefs.pumpHoldToConfirm);
+          }
         }
         prefsHydratedUidRef.current = uid;
       })
@@ -375,7 +439,7 @@ export default function App() {
     };
   }, [isApprovedLive, auth.user]);
 
-  // Debounced (1 second) sync of harmless UI preferences to `users/{uid}`
+  // Debounced sync of UI preferences to `users/{uid}`
   useEffect(() => {
     if (
       !isApprovedLive ||
@@ -395,6 +459,8 @@ export default function App() {
         plantName,
         voiceSettings,
         customStages,
+        pumpFlowRates,
+        pumpHoldToConfirm,
       });
     }, 1000);
 
@@ -411,7 +477,43 @@ export default function App() {
     plantName,
     voiceSettings,
     customStages,
+    pumpFlowRates,
+    pumpHoldToConfirm,
   ]);
+
+  // Real-time cross-device sync for shared greenhouse reservoir config (`/config/reservoirs`)
+  useEffect(() => {
+    if (!isApprovedLive) return;
+    const unsubscribe = subscribeReservoirConfig((cloudConfig) => {
+      if (cloudConfig) {
+        setReservoirConfig(cloudConfig);
+      }
+    });
+    return () => unsubscribe();
+  }, [isApprovedLive]);
+
+  // Real-time cross-device sync for Amy setpoint recommendation audit log (`/amySuggestions`)
+  useEffect(() => {
+    if (!isApprovedLive) return;
+    const unsubscribe = subscribeAmySuggestions((cloudRecords) => {
+      setAmySuggestions(cloudRecords);
+    });
+    return () => unsubscribe();
+  }, [isApprovedLive]);
+
+  // Periodic background cloud backup every 10 minutes (live mode, owner/controller)
+  useEffect(() => {
+    if (!isApprovedLive || isViewer) return;
+    const intervalId = window.setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+        return;
+      }
+      void saveCloudBackup().catch(() => {
+        // Silent background snapshot
+      });
+    }, 10 * 60 * 1000);
+    return () => window.clearInterval(intervalId);
+  }, [isApprovedLive, isViewer]);
 
   const applyServerState = useCallback((payload: ServerStatePayload) => {
     setDeviceStatus(payload.device);
@@ -472,8 +574,6 @@ export default function App() {
     };
     setSettings(nextSettings);
 
-    // Only replace draftSettings on initial load or when server settings revision changes,
-    // so 2-second polling never overwrites sliders the user is currently editing.
     if (lastSettingsRevRef.current !== payload.settings.rev) {
       lastSettingsRevRef.current = payload.settings.rev;
       setDraftSettings(nextSettings);
@@ -520,7 +620,7 @@ export default function App() {
     }
   }, [applyServerState, showToast]);
 
-  // Live 2-second polling of GET /api/state (paused automatically while tab is hidden)
+  // Live 2-second polling of GET /api/state
   useEffect(() => {
     if (!isApprovedLive) {
       setInitialStateLoading(false);
@@ -568,7 +668,7 @@ export default function App() {
     };
   }, [isApprovedLive, pollServerState]);
 
-  // Demo mode loop (5s simulated ticks, completely local — ZERO server or Firestore calls)
+  // Demo mode loop
   const pushDemoEvent = useCallback((text: string, isAlert: boolean) => {
     const item: EventItem = {
       id: `demo-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
@@ -643,7 +743,6 @@ export default function App() {
     return () => window.clearInterval(intervalId);
   }, [demoActive, pushDemoEvent]);
 
-  // Derive connection status (15-second offline rule in v3)
   const connectionStatus: ConnectionStatus = useMemo(() => {
     if (demoActive) return 'demo';
     if (!isApprovedLive) return 'offline';
@@ -669,7 +768,6 @@ export default function App() {
 
   const activeFault: FaultCode = telemetry?.fault ?? 'none';
 
-  // Local device alerts (browser notification + Web Audio beep) on new lockout or offline transition
   useEffect(() => {
     const prevFault = prevFaultRef.current;
     if (prevFault === 'none' && activeFault !== 'none') {
@@ -705,6 +803,113 @@ export default function App() {
     browserNotifEnabled,
   ]);
 
+  // Sync tactile pump progress bars with live ESP32 / demo telemetry
+  useEffect(() => {
+    const waterOn = Boolean(telemetry?.water);
+    const fertOn = Boolean(telemetry?.fert);
+    const now = Date.now();
+
+    setActivePumpRuns((prev) => {
+      let nextWater = prev.water;
+      let nextFert = prev.fert;
+
+      if (waterOn) {
+        if (!nextWater) {
+          nextWater = {
+            startedAtMs: now,
+            durationMs: Math.max(1, settings.waterSeconds) * 1000,
+            confirmed: true,
+          };
+        } else if (!nextWater.confirmed) {
+          nextWater = { ...nextWater, confirmed: true };
+        }
+      } else if (nextWater && nextWater.confirmed) {
+        nextWater = null;
+      }
+
+      if (fertOn) {
+        if (!nextFert) {
+          nextFert = {
+            startedAtMs: now,
+            durationMs: Math.max(1, settings.fertSeconds) * 1000,
+            confirmed: true,
+          };
+        } else if (!nextFert.confirmed) {
+          nextFert = { ...nextFert, confirmed: true };
+        }
+      } else if (nextFert && nextFert.confirmed) {
+        nextFert = null;
+      }
+
+      if (nextWater === prev.water && nextFert === prev.fert) return prev;
+      return { water: nextWater, fert: nextFert };
+    });
+  }, [telemetry?.water, telemetry?.fert, settings.waterSeconds, settings.fertSeconds]);
+
+  // Auto-clear completed pump run bars cleanly once their countdown finishes
+  useEffect(() => {
+    const timers: number[] = [];
+    const now = Date.now();
+
+    if (activePumpRuns.water) {
+      const remaining =
+        activePumpRuns.water.startedAtMs +
+        activePumpRuns.water.durationMs -
+        now;
+      timers.push(
+        window.setTimeout(() => {
+          setActivePumpRuns((prev) =>
+            prev.water &&
+            Date.now() >= prev.water.startedAtMs + prev.water.durationMs
+              ? { ...prev, water: null }
+              : prev,
+          );
+        }, Math.max(50, remaining + 120)),
+      );
+    }
+
+    if (activePumpRuns.fert) {
+      const remaining =
+        activePumpRuns.fert.startedAtMs +
+        activePumpRuns.fert.durationMs -
+        now;
+      timers.push(
+        window.setTimeout(() => {
+          setActivePumpRuns((prev) =>
+            prev.fert &&
+            Date.now() >= prev.fert.startedAtMs + prev.fert.durationMs
+              ? { ...prev, fert: null }
+              : prev,
+          );
+        }, Math.max(50, remaining + 120)),
+      );
+    }
+
+    return () => {
+      for (const id of timers) window.clearTimeout(id);
+    };
+  }, [activePumpRuns.water, activePumpRuns.fert]);
+
+  // Clear optimistic lid override once telemetry catches up or expires
+  useEffect(() => {
+    if (!optimisticLid) return;
+    if (telemetry?.lid === optimisticLid.state) {
+      setOptimisticLid(null);
+      return;
+    }
+    const remaining = optimisticLid.expiresAtMs - Date.now();
+    const id = window.setTimeout(
+      () => setOptimisticLid(null),
+      Math.max(50, remaining),
+    );
+    return () => window.clearTimeout(id);
+  }, [optimisticLid, telemetry?.lid]);
+
+  const effectiveLidState: 'open' | 'closed' =
+    optimisticLid && optimisticLid.expiresAtMs > nowTickMs
+      ? optimisticLid.state
+      : (telemetry?.lid ?? 'closed');
+
   const sendCommand = useCallback(
     (cmd: CommandPayload) => {
       if (isViewer) {
@@ -717,6 +922,33 @@ export default function App() {
       }
 
       if (demoActive) {
+        const now = Date.now();
+        if (cmd.cmd === 'water') {
+          setActivePumpRuns({
+            water: {
+              startedAtMs: now,
+              durationMs: cmd.seconds * 1000,
+              confirmed: true,
+            },
+            fert: null,
+          });
+        } else if (cmd.cmd === 'fert') {
+          setActivePumpRuns({
+            water: null,
+            fert: {
+              startedAtMs: now,
+              durationMs: cmd.seconds * 1000,
+              confirmed: true,
+            },
+          });
+        } else if (cmd.cmd === 'stop') {
+          setActivePumpRuns({ water: null, fert: null });
+        } else if (cmd.cmd === 'lid') {
+          setOptimisticLid({
+            state: cmd.state === 'open' ? 'open' : 'closed',
+            expiresAtMs: now + 3000,
+          });
+        }
         const { nextState, emittedEvents } = applyDemoCommand(
           demoRef.current,
           cmd,
@@ -744,7 +976,6 @@ export default function App() {
         return;
       }
 
-      // Live mode: settings updates go to POST /api/settings (allowed even if ESP32 is temporarily offline, synced on next poll)
       if (cmd.cmd === 'settings') {
         const { cmd: _unused, ...patch } = cmd;
         void (async () => {
@@ -770,10 +1001,37 @@ export default function App() {
         return;
       }
 
-      // Actuator commands require the ESP32 to be online
       if (connectionStatus !== 'online') {
         showToast('Device is offline — command not sent');
         return;
+      }
+
+      const cmdStartMs = Date.now();
+      if (cmd.cmd === 'water') {
+        setActivePumpRuns({
+          water: {
+            startedAtMs: cmdStartMs,
+            durationMs: cmd.seconds * 1000,
+            confirmed: false,
+          },
+          fert: null,
+        });
+      } else if (cmd.cmd === 'fert') {
+        setActivePumpRuns({
+          water: null,
+          fert: {
+            startedAtMs: cmdStartMs,
+            durationMs: cmd.seconds * 1000,
+            confirmed: false,
+          },
+        });
+      } else if (cmd.cmd === 'stop') {
+        setActivePumpRuns({ water: null, fert: null });
+      } else if (cmd.cmd === 'lid') {
+        setOptimisticLid({
+          state: cmd.state === 'open' ? 'open' : 'closed',
+          expiresAtMs: cmdStartMs + 6000,
+        });
       }
 
       void (async () => {
@@ -790,6 +1048,13 @@ export default function App() {
           );
           void pollServerState();
         } catch (err) {
+          if (cmd.cmd === 'water') {
+            setActivePumpRuns((prev) => ({ ...prev, water: null }));
+          } else if (cmd.cmd === 'fert') {
+            setActivePumpRuns((prev) => ({ ...prev, fert: null }));
+          } else if (cmd.cmd === 'lid') {
+            setOptimisticLid(null);
+          }
           if (err instanceof ApiError) {
             if (err.status === 401 || err.status === 429) return;
             if (err.status === 409 || err.code === 'device_offline') {
@@ -807,6 +1072,108 @@ export default function App() {
   const activeStage = useMemo(
     () => findActiveStageProfile(settings, customStages),
     [settings, customStages],
+  );
+
+  const reservoirEstimates = useMemo(
+    () =>
+      computeReservoirEstimates({
+        events,
+        config: reservoirConfig,
+        flowRates: pumpFlowRates,
+        settings,
+        waterTankOk: telemetry?.waterTank,
+        fertTankOk: telemetry?.fertTank,
+        nowMs: nowTickMs,
+      }),
+    [
+      events,
+      reservoirConfig,
+      pumpFlowRates,
+      settings,
+      telemetry?.waterTank,
+      telemetry?.fertTank,
+      nowTickMs,
+    ],
+  );
+
+  const handleUpdateReservoirConfig = useCallback(
+    (next: ReservoirConfig) => {
+      if (isViewer) {
+        showToast('View only — ask the owner for control access');
+        return;
+      }
+      const clamped = clampReservoirConfig({ ...next, updatedAt: Date.now() });
+      setReservoirConfig(clamped);
+      if (isApprovedLive) {
+        void saveReservoirConfigToCloud(clamped).then((ok) => {
+          showToast(
+            ok
+              ? 'Reservoir capacities synced across devices'
+              : 'Saved locally — cloud sync will retry when online',
+          );
+        });
+      } else {
+        showToast('Reservoir capacity updated');
+      }
+    },
+    [isViewer, isApprovedLive, showToast],
+  );
+
+  const handleMarkReservoirRefilled = useCallback(
+    (kind: 'water' | 'fert') => {
+      if (isViewer) {
+        showToast('View only — ask the owner for control access');
+        return;
+      }
+      const now = Date.now();
+      const next = clampReservoirConfig({
+        ...reservoirConfig,
+        ...(kind === 'water'
+          ? { waterRefilledAtMs: now }
+          : { fertRefilledAtMs: now }),
+        updatedAt: now,
+      });
+      setReservoirConfig(next);
+
+      if (demoActive) {
+        if (kind === 'water' && demoRef.current.telemetry.waterTank === false) {
+          const { nextState, emittedEvents } = setDemoWaterTankEmpty(
+            demoRef.current,
+            false,
+          );
+          demoRef.current = nextState;
+          setTelemetry({ ...nextState.telemetry });
+          for (const ev of emittedEvents) {
+            pushDemoEvent(ev, false);
+          }
+        } else {
+          pushDemoEvent(
+            kind === 'water'
+              ? 'Water reservoir marked refilled'
+              : 'Fertiliser reservoir marked refilled',
+            false,
+          );
+        }
+      }
+
+      const capLabel = formatVolumeMl(
+        kind === 'water' ? next.waterCapacityMl : next.fertCapacityMl,
+      );
+      if (isApprovedLive) {
+        void saveReservoirConfigToCloud(next).then((ok) => {
+          showToast(
+            ok
+              ? `${kind === 'water' ? 'Water' : 'Fertiliser'} reservoir refilled (${capLabel}) · synced`
+              : `${kind === 'water' ? 'Water' : 'Fertiliser'} reservoir refilled (${capLabel}) · saved locally`,
+          );
+        });
+      } else {
+        showToast(
+          `${kind === 'water' ? 'Water' : 'Fertiliser'} reservoir marked refilled (${capLabel})`,
+        );
+      }
+    },
+    [isViewer, reservoirConfig, demoActive, isApprovedLive, pushDemoEvent, showToast],
   );
 
   const handleApplyStage = (stage: StageProfile, cmd: CommandPayload) => {
@@ -851,19 +1218,263 @@ export default function App() {
     setCustomStages((prev) => prev.filter((s) => s.id !== id));
   };
 
-  const handleApplySuggestedSettings = (
-    patch: Partial<Record<EditableSettingKey, number>>,
-  ) => {
-    if (isViewer) {
-      showToast('View only — ask the owner to apply settings');
-      return;
-    }
-    setDraftSettings((prev) => ({ ...prev, ...patch }));
-    setActiveTab('controls');
-    showToast('Suggested setpoints filled on Controls — press Save to send');
-  };
+  const applySettingsPatchNow = useCallback(
+    async (patch: SettingsPatch): Promise<boolean> => {
+      if (isViewer) {
+        showToast('View only — ask the owner for control access');
+        return false;
+      }
 
-  const handleOpenSettings = (section?: 'profile' | 'device' | 'access') => {
+      if (demoActive) {
+        const { nextState, emittedEvents } = applyDemoCommand(
+          demoRef.current,
+          { cmd: 'settings', ...patch },
+          Date.now(),
+        );
+        demoRef.current = nextState;
+        setTelemetry({ ...nextState.telemetry });
+        setSettings({ ...nextState.settings });
+        setDraftSettings({ ...nextState.settings });
+        setLastUpdatedMs(Date.now());
+        for (const ev of emittedEvents) {
+          pushDemoEvent(ev, ev.startsWith('ALERT'));
+        }
+        return true;
+      }
+
+      if (connectionStatus !== 'online') {
+        showToast('Device is offline — setpoints not applied');
+        return false;
+      }
+
+      try {
+        const res = await saveDeviceSettings(patch);
+        lastSettingsRevRef.current = res.rev;
+        pendingSettingsAckRevRef.current = res.rev;
+        setSettings(res.settings);
+        setDraftSettings(res.settings);
+        void pollServerState();
+        return true;
+      } catch (err) {
+        if (err instanceof ApiError && (err.status === 401 || err.status === 429)) {
+          return false;
+        }
+        showToast(
+          err instanceof Error
+            ? err.message
+            : 'Could not save settings right now',
+        );
+        return false;
+      }
+    },
+    [
+      connectionStatus,
+      demoActive,
+      isViewer,
+      pollServerState,
+      pushDemoEvent,
+      showToast,
+    ],
+  );
+
+  const handleApplyProposalNow = useCallback(
+    async (params: {
+      messageId: string;
+      proposed: SettingsPatch;
+      previous: SettingsPatch;
+      summary: string;
+    }): Promise<string | null> => {
+      const ok = await applySettingsPatchNow(params.proposed);
+      if (!ok) return null;
+
+      const now = Date.now();
+      const id = `sug_${now}_${Math.random().toString(36).slice(2, 8)}`;
+      const actorEmail = demoActive
+        ? 'demo@verdant.local'
+        : auth.user?.email?.toLowerCase().trim() || '';
+      const actorName = demoActive
+        ? 'Demo Explorer'
+        : auth.user?.displayName?.trim() || activeFirstName || 'Member';
+
+      const record: AmySuggestionRecord = {
+        id,
+        status: 'applied',
+        plantName: plantName.trim().slice(0, 100),
+        summary: params.summary.trim().slice(0, 300),
+        actorEmail,
+        actorName: actorName.slice(0, 100),
+        proposed: params.proposed,
+        previous: params.previous,
+        createdAtMs: now,
+        updatedAtMs: now,
+      };
+
+      setChatMessages((prev) =>
+        prev.map((m) =>
+          m.id === params.messageId
+            ? {
+                ...m,
+                suggestionId: id,
+                suggestionStatus: 'applied',
+                suggestionPrevious: params.previous,
+              }
+            : m,
+        ),
+      );
+      setAmySuggestions((prev) =>
+        [record, ...prev.filter((item) => item.id !== id)].slice(0, 25),
+      );
+
+      if (isApprovedLive) {
+        const synced = await createAmySuggestionInCloud({
+          id,
+          status: 'applied',
+          plantName: record.plantName,
+          summary: record.summary,
+          actorEmail: record.actorEmail,
+          actorName: record.actorName,
+          proposed: record.proposed,
+          previous: record.previous,
+        });
+        showToast(
+          synced
+            ? 'Amy setpoints applied — synced across devices'
+            : 'Amy setpoints applied — saved locally',
+        );
+      } else {
+        showToast('Amy setpoints applied to simulated chamber');
+      }
+
+      return id;
+    },
+    [
+      activeFirstName,
+      applySettingsPatchNow,
+      auth.user,
+      demoActive,
+      isApprovedLive,
+      plantName,
+      showToast,
+    ],
+  );
+
+  const handleReviewProposalInControls = useCallback(
+    (patch: SettingsPatch) => {
+      if (isViewer) {
+        showToast('View only — ask the owner to apply settings');
+        return;
+      }
+      setDraftSettings((prev) => ({ ...prev, ...patch }));
+      setActiveTab('controls');
+      setAmyOpen(false);
+      showToast('Suggested setpoints loaded in Controls — press Save to send');
+    },
+    [isViewer, showToast],
+  );
+
+  const handleDismissProposal = useCallback(
+    async (params: {
+      messageId: string;
+      proposed: SettingsPatch;
+      previous: SettingsPatch;
+      summary: string;
+    }): Promise<void> => {
+      if (isViewer) return;
+      const now = Date.now();
+      const id = `sug_${now}_${Math.random().toString(36).slice(2, 8)}`;
+      const actorEmail = demoActive
+        ? 'demo@verdant.local'
+        : auth.user?.email?.toLowerCase().trim() || '';
+      const actorName = demoActive
+        ? 'Demo Explorer'
+        : auth.user?.displayName?.trim() || activeFirstName || 'Member';
+
+      const record: AmySuggestionRecord = {
+        id,
+        status: 'dismissed',
+        plantName: plantName.trim().slice(0, 100),
+        summary: params.summary.trim().slice(0, 300),
+        actorEmail,
+        actorName: actorName.slice(0, 100),
+        proposed: params.proposed,
+        previous: params.previous,
+        createdAtMs: now,
+        updatedAtMs: now,
+      };
+
+      setChatMessages((prev) =>
+        prev.map((m) =>
+          m.id === params.messageId
+            ? {
+                ...m,
+                suggestionId: id,
+                suggestionStatus: 'dismissed',
+                suggestionPrevious: params.previous,
+              }
+            : m,
+        ),
+      );
+      setAmySuggestions((prev) =>
+        [record, ...prev.filter((item) => item.id !== id)].slice(0, 25),
+      );
+
+      if (isApprovedLive) {
+        await createAmySuggestionInCloud({
+          id,
+          status: 'dismissed',
+          plantName: record.plantName,
+          summary: record.summary,
+          actorEmail: record.actorEmail,
+          actorName: record.actorName,
+          proposed: record.proposed,
+          previous: record.previous,
+        });
+      }
+    },
+    [activeFirstName, auth.user, demoActive, isApprovedLive, isViewer, plantName],
+  );
+
+  const handleRevertSuggestion = useCallback(
+    async (record: AmySuggestionRecord): Promise<void> => {
+      const ok = await applySettingsPatchNow(record.previous);
+      if (!ok) return;
+
+      const now = Date.now();
+      setAmySuggestions((prev) =>
+        prev.map((item) =>
+          item.id === record.id
+            ? { ...item, status: 'reverted', updatedAtMs: now }
+            : item,
+        ),
+      );
+      setChatMessages((prev) =>
+        prev.map((m) =>
+          m.suggestionId === record.id
+            ? { ...m, suggestionStatus: 'reverted' }
+            : m,
+        ),
+      );
+
+      if (isApprovedLive) {
+        const synced = await updateAmySuggestionStatusInCloud(
+          record.id,
+          'reverted',
+        );
+        showToast(
+          synced
+            ? 'Previous setpoints restored — synced across devices'
+            : 'Previous setpoints restored',
+        );
+      } else {
+        showToast('Previous setpoints restored');
+      }
+    },
+    [applySettingsPatchNow, isApprovedLive, showToast],
+  );
+
+  const handleOpenSettings = (
+    section?: 'preferences' | 'device' | 'access',
+  ) => {
     setSettingsSection(section);
     setSettingsOpen(true);
   };
@@ -878,6 +1489,7 @@ export default function App() {
     prevFaultRef.current = 'none';
     setDemoActive(false);
     setSettingsOpen(false);
+    setDiagnosticsOpen(false);
     setBuildGuideOpen(false);
     setAmyOpen(false);
     setTelemetry(null);
@@ -927,8 +1539,8 @@ export default function App() {
     }
     showToast(
       empty
-        ? 'Demo water tank set to EMPTY'
-        : 'Demo water tank refilled (OK)',
+        ? 'Demo water reservoir set to empty'
+        : 'Demo water reservoir refilled',
     );
   };
 
@@ -936,96 +1548,66 @@ export default function App() {
     ? events
     : events.filter((e) => !e.isAlert);
 
-  const disabledAmyWidget = (
-    <AmyWidget
-      open={false}
-      onSetOpen={() => {}}
-      disabled
-      disabledTooltip="Sign in to chat with Amy"
-      plantName={plantName}
-      onChangePlantName={setPlantName}
-      messages={[]}
-      onChangeMessages={() => {}}
-      maxPumpSeconds={settings.maxPumpSeconds}
-      voiceSettings={voiceSettings}
-      onApplySuggestedSettings={() => {}}
-      queuedPrompt={null}
-      onConsumeQueuedPrompt={() => {}}
-    />
-  );
-
-  // 1. Auth loading screen (when not in Demo mode)
+  // 1. Auth loading screen
   if (!demoActive && auth.status === 'loading') {
     return (
-      <div className="min-h-screen gg-grid-bg flex items-center justify-center p-6">
-        <div className="rounded-[20px] border border-slate-200 dark:border-[#232838] bg-white dark:bg-[#12151f] px-6 py-7 shadow-2xl flex flex-col items-center text-center gap-3">
-          <div className="h-12 w-12 rounded-2xl bg-[#0f172a] text-white dark:bg-[#eef1f5] dark:text-[#0a0c14] flex items-center justify-center font-mono text-base font-bold">
+      <div className="min-h-screen gg-paper-bg flex items-center justify-center p-6">
+        <div className="rounded-md border border-[#DCD8CE] dark:border-[#2B2F2B] bg-[#F6F4EF] dark:bg-[#1C1F1C] px-7 py-7 flex flex-col items-center text-center gap-3">
+          <div className="h-10 w-10 rounded-md bg-[#2A4734] text-[#F6F4EF] dark:bg-[#7E9E87] dark:text-[#141614] flex items-center justify-center font-serif-editorial text-lg font-medium">
             V
           </div>
-          <Loader2 className="w-5 h-5 animate-spin text-emerald-500 dark:text-[#34d399]" />
-          <div className="font-mono text-xs text-slate-600 dark:text-[#8d95a8]">
-            Checking your greenhouse access...
+          <Loader2 className="w-4 h-4 animate-spin text-[#5C615B] dark:text-[#8F948C]" />
+          <div className="text-xs text-[#686D66] dark:text-[#8F948C]">
+            Checking greenhouse access...
           </div>
         </div>
-        {disabledAmyWidget}
       </div>
     );
   }
 
-  // 2. Signed-out Login screen (never exposes any greenhouse data)
+  // 2. Signed-out Login screen
   if (!demoActive && auth.status === 'signed-out') {
     return (
-      <>
-        <LoginScreen
-          onContinueWithGoogle={() => void auth.signInWithGoogle()}
-          onStartDemo={() => setDemoActive(true)}
-          signingIn={auth.signingIn}
-          authError={auth.authError}
-        />
-        {disabledAmyWidget}
-      </>
+      <LoginScreen
+        onContinueWithGoogle={() => void auth.signInWithGoogle()}
+        onStartDemo={() => setDemoActive(true)}
+        signingIn={auth.signingIn}
+        authError={auth.authError}
+      />
     );
   }
 
-  // 3. Owner not set up screen (OWNER_EMAIL secret missing on server)
+  // 3. Owner not configured screen
   if (!demoActive && auth.status === 'owner-not-configured') {
     return (
-      <>
-        <OwnerNotConfiguredScreen
-          onStartDemo={() => setDemoActive(true)}
-          onSignOut={() => void handleSignOut()}
-        />
-        {disabledAmyWidget}
-      </>
+      <OwnerNotConfiguredScreen
+        onStartDemo={() => setDemoActive(true)}
+        onSignOut={() => void handleSignOut()}
+      />
     );
   }
 
-  // 4. Access-pending screen for signed-in users not yet approved by the owner
+  // 4. Access-pending screen
   if (!demoActive && auth.status === 'pending' && auth.user) {
     return (
-      <>
-        <AccessPendingScreen
-          user={auth.user}
-          onStartDemo={() => setDemoActive(true)}
-          onSignOut={() => void handleSignOut()}
-        />
-        {disabledAmyWidget}
-      </>
+      <AccessPendingScreen
+        user={auth.user}
+        onStartDemo={() => setDemoActive(true)}
+        onSignOut={() => void handleSignOut()}
+      />
     );
   }
 
-  // 5. Approved user OR Demo mode -> full Green Gardener v3 app
+  // 5. Approved user OR Demo mode -> Verdant calm botanical editorial app
   return (
-    <div className="min-h-screen gg-grid-bg text-slate-900 dark:text-[#f3f5f9] flex flex-col">
+    <div className="min-h-screen gg-paper-bg text-[#1C1F1C] dark:text-[#EAE6DF] flex flex-col">
       <HeaderBar
         activeTab={activeTab}
         onSelectTab={setActiveTab}
         status={connectionStatus}
         fault={activeFault}
-        rssi={telemetry ? telemetry.rssi : null}
         firstName={activeFirstName}
         photoURL={activePhotoURL}
-        isOwner={isOwner}
         events={visibleEvents}
         onMarkAllRead={handleMarkAllRead}
         isDark={isDark}
@@ -1053,13 +1635,13 @@ export default function App() {
       )}
 
       {demoActive && (
-        <div className="border-b border-sky-500/20 bg-sky-500/10 text-sky-800 dark:text-[#38bdf8] px-4 py-1.5 text-center font-mono text-[11px]">
-          Demo mode active — simulated ESP32 greenhouse telemetry (no login or
-          server access)
+        <div className="border-b border-[#DCD8CE] dark:border-[#2B2F2B] bg-[#EFECE6] dark:bg-[#1C1F1C] text-[#686D66] dark:text-[#8F948C] px-4 py-1.5 text-center text-xs">
+          Demo mode — simulated ESP32 chamber telemetry (no login or server
+          sync)
         </div>
       )}
 
-      <main className="flex-1 max-w-[1440px] w-full mx-auto px-3 sm:px-5 py-5 pb-28 md:pb-12">
+      <main className="flex-1 max-w-[1360px] w-full mx-auto px-4 sm:px-6 py-6 sm:py-8 pb-24 md:pb-14">
         {activeTab === 'dashboard' && (
           <DashboardTab
             telemetry={telemetry}
@@ -1071,15 +1653,15 @@ export default function App() {
               setTempUnit((prev) => (prev === 'C' ? 'F' : 'C'))
             }
             activeStage={activeStage}
-            customStages={customStages}
-            onApplyStage={handleApplyStage}
-            onSaveCustomStage={handleSaveCustomStage}
-            onDeleteCustomStage={handleDeleteCustomStage}
             onSendCommand={sendCommand}
             pumpCooldownUntilMs={pumpCooldownUntilMs}
+            activePumpRuns={activePumpRuns}
+            effectiveLidState={effectiveLidState}
+            reservoirEstimates={reservoirEstimates}
             onNavigateTab={(tab) => setActiveTab(tab)}
-            onOpenAmy={() => setAmyOpen(true)}
+            onOpenDiagnostics={() => setDiagnosticsOpen(true)}
             isViewer={isViewer}
+            pumpHoldToConfirm={pumpHoldToConfirm}
           />
         )}
 
@@ -1098,24 +1680,18 @@ export default function App() {
             onDeleteCustomStage={handleDeleteCustomStage}
             onSendCommand={sendCommand}
             pumpCooldownUntilMs={pumpCooldownUntilMs}
+            activePumpRuns={activePumpRuns}
+            effectiveLidState={effectiveLidState}
             isViewer={isViewer}
-          />
-        )}
-
-        {activeTab === 'health' && (
-          <HealthScannerTab
-            telemetry={telemetry}
-            settings={settings}
-            status={connectionStatus}
-            lastUpdatedMs={lastUpdatedMs}
-            readings={demoReadings}
-            activeStage={activeStage}
-            isDemo={demoActive}
-            plantName={plantName}
-            onAskAmyHealth={() =>
+            pumpHoldToConfirm={pumpHoldToConfirm}
+            pumpFlowRates={pumpFlowRates}
+            onChangePumpFlowRates={setPumpFlowRates}
+            reservoirConfig={reservoirConfig}
+            onUpdateReservoirConfig={handleUpdateReservoirConfig}
+            onAskAmyOptimize={() =>
               setQueuedAmyPrompt({
                 id: Date.now(),
-                text: "Please check my plant's health using the latest data.",
+                text: 'Recommend optimal setpoints for my current plant and live conditions.',
               })
             }
           />
@@ -1124,19 +1700,42 @@ export default function App() {
         {activeTab === 'analytics' && (
           <AnalyticsTab
             isDemo={demoActive}
+            isViewer={isViewer}
             readings={demoReadings}
+            events={events}
             telemetry={telemetry}
             lastUpdatedMs={lastUpdatedMs}
             settings={settings}
             tempUnit={tempUnit}
             isDark={isDark}
+            pumpFlowRates={pumpFlowRates}
+            reservoirEstimates={reservoirEstimates}
+            onMarkReservoirRefilled={handleMarkReservoirRefilled}
+            onNavigateControls={() => setActiveTab('controls')}
           />
         )}
       </main>
 
       <NavBar activeTab={activeTab} onSelectTab={setActiveTab} />
 
-      {/* Settings Drawer (opened from user chip or Wifi chip) */}
+      <HealthScannerTab
+        open={diagnosticsOpen}
+        onClose={() => setDiagnosticsOpen(false)}
+        telemetry={telemetry}
+        settings={settings}
+        status={connectionStatus}
+        lastUpdatedMs={lastUpdatedMs}
+        readings={demoReadings}
+        activeStage={activeStage}
+        onAskAmyHealth={() => {
+          setDiagnosticsOpen(false);
+          setQueuedAmyPrompt({
+            id: Date.now(),
+            text: "Please check my plant's health using the latest data.",
+          });
+        }}
+      />
+
       <SettingsDrawer
         open={settingsOpen}
         initialSection={settingsSection}
@@ -1161,6 +1760,8 @@ export default function App() {
         onChangeTempUnit={setTempUnit}
         themePref={themePref}
         onChangeThemePref={setThemePref}
+        pumpHoldToConfirm={pumpHoldToConfirm}
+        onChangePumpHoldToConfirm={setPumpHoldToConfirm}
         voiceSettings={voiceSettings}
         onChangeVoiceSettings={setVoiceSettings}
         notificationsEnabled={notificationsEnabled}
@@ -1173,8 +1774,8 @@ export default function App() {
         onChangeDemoFault={handleSimulateDemoFault}
         demoWaterTankEmpty={demoActive && telemetry?.waterTank === false}
         onChangeDemoWaterTankEmpty={handleToggleDemoWaterTankEmpty}
-        demoReadings={demoReadings}
         onOpenBuildGuide={() => setBuildGuideOpen(true)}
+        onRestoredBackup={() => void pollServerState()}
         lockoutBanner={
           <FaultLockoutBanner
             fault={activeFault}
@@ -1193,17 +1794,18 @@ export default function App() {
         }
       />
 
-      {/* Full-screen Build Guide viewer (inside Settings only, never a tab) */}
       {buildGuideOpen && (
         <BuildGuideViewer onBack={() => setBuildGuideOpen(false)} />
       )}
 
-      {/* Always-visible Floating Amy Widget */}
+      {/* Slide-over Amy Agronomist Drawer (opened exclusively via Ask Amy button) */}
       <AmyWidget
         open={amyOpen}
         onSetOpen={setAmyOpen}
         isDemo={demoActive}
         isViewer={isViewer}
+        connectionStatus={connectionStatus}
+        tempUnit={tempUnit}
         userFirstName={activeFirstName}
         plantName={plantName}
         onChangePlantName={setPlantName}
@@ -1212,9 +1814,13 @@ export default function App() {
         settings={settings}
         messages={chatMessages}
         onChangeMessages={setChatMessages}
+        suggestions={amySuggestions}
         maxPumpSeconds={settings.maxPumpSeconds}
         voiceSettings={voiceSettings}
-        onApplySuggestedSettings={handleApplySuggestedSettings}
+        onApplyProposalNow={handleApplyProposalNow}
+        onReviewInControls={handleReviewProposalInControls}
+        onDismissProposal={handleDismissProposal}
+        onRevertSuggestion={handleRevertSuggestion}
         queuedPrompt={queuedAmyPrompt}
         onConsumeQueuedPrompt={() => setQueuedAmyPrompt(null)}
       />
@@ -1223,7 +1829,7 @@ export default function App() {
       {toastMsg && (
         <div
           role="status"
-          className="fixed left-1/2 -translate-x-1/2 bottom-20 md:bottom-6 z-[80] px-4 py-2.5 rounded-xl bg-[#0f172a] text-white dark:bg-[#eef1f5] dark:text-[#0a0c14] font-medium text-xs shadow-2xl border border-slate-700 dark:border-slate-300"
+          className="fixed left-1/2 -translate-x-1/2 bottom-20 md:bottom-6 z-[80] px-4 py-2.5 rounded-md bg-[#2A4734] text-[#F6F4EF] dark:bg-[#7E9E87] dark:text-[#141614] font-medium text-xs shadow-lg"
         >
           {toastMsg}
         </div>

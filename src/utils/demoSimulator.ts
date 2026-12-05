@@ -2,7 +2,6 @@ import type {
   CommandPayload,
   EventItem,
   FaultCode,
-  PhotoCheckResult,
   Settings,
   StoredReading,
   Telemetry,
@@ -112,67 +111,73 @@ export function generateDemoSeedHistory(nowMs = Date.now()): {
 } {
   const readings: StoredReading[] = [];
 
+  const sampleAt = (tsMs: number, waterFlag: boolean): StoredReading => {
+    const hours = tsMs / 3600_000;
+    const temp = Number(
+      (
+        26.0 +
+        Math.sin((hours * 2 * Math.PI) / 24 - 1.2) * 3.1 +
+        Math.sin((hours * 2 * Math.PI) / 8) * 0.7
+      ).toFixed(2),
+    );
+    const hum = Number(
+      (
+        66.0 +
+        Math.cos((hours * 2 * Math.PI) / 24 - 0.8) * 10.5 +
+        Math.cos((hours * 2 * Math.PI) / 10) * 2.0
+      ).toFixed(1),
+    );
+    const soil = Math.max(
+      24,
+      Math.min(
+        82,
+        Math.round(
+          46 +
+            Math.sin((hours * 2 * Math.PI) / 18) * 11 +
+            Math.cos((hours * 2 * Math.PI) / 6) * 3,
+        ),
+      ),
+    );
+    const light = computeDaylightPct(tsMs);
+    return {
+      tsMs,
+      temp,
+      hum,
+      soil,
+      light,
+      lid: temp > 30 || hum > 80 ? 'open' : 'closed',
+      water: waterFlag,
+      fert: false,
+      mode: 'auto',
+    };
+  };
+
   for (let i = 48; i >= 1; i--) {
     const tsMs = nowMs - 24 * 3600_000 - i * 3 * 3600_000;
-    const temp = Number((25.5 + Math.sin(i * 0.45) * 4.2).toFixed(1));
-    const hum = Number((65.0 + Math.cos(i * 0.38) * 12).toFixed(1));
-    const soil = 40 + Math.round(Math.sin(i * 0.7) * 14);
-    const light = computeDaylightPct(tsMs);
-    readings.push({
-      tsMs,
-      temp,
-      hum,
-      soil: Math.max(22, Math.min(82, soil)),
-      light,
-      lid: temp > 30 || hum > 80 ? 'open' : 'closed',
-      water: i % 12 === 0,
-      fert: false,
-      mode: 'auto',
-    });
+    readings.push(sampleAt(tsMs, i % 12 === 0));
   }
 
-  for (let i = 46; i >= 1; i--) {
-    const tsMs = nowMs - 3600_000 - i * 30 * 60_000;
-    const temp = Number((26.0 + Math.sin(i * 0.35) * 3.8).toFixed(1));
-    const hum = Number((66.0 + Math.cos(i * 0.3) * 11).toFixed(1));
-    const soil = 42 + Math.round(Math.cos(i * 0.4) * 12);
-    const light = computeDaylightPct(tsMs);
-    readings.push({
-      tsMs,
-      temp,
-      hum,
-      soil: Math.max(24, Math.min(80, soil)),
-      light,
-      lid: temp > 30 || hum > 80 ? 'open' : 'closed',
-      water: i === 24,
-      fert: false,
-      mode: 'auto',
-    });
+  for (let i = 72; i >= 1; i--) {
+    const tsMs = nowMs - 3600_000 - i * 20 * 60_000;
+    readings.push(sampleAt(tsMs, i === 36));
   }
 
   for (let i = 60; i >= 1; i--) {
     const tsMs = nowMs - i * 55_000;
-    const temp = Number((26.2 + Math.sin(i * 0.14) * 3.2).toFixed(1));
-    const hum = Number((67.0 + Math.cos(i * 0.12) * 9.0).toFixed(1));
-    const soil =
-      i > 30 ? 36 + Math.round((60 - i) * 0.15) : 52 - Math.round((30 - i) * 0.2);
-    const light = computeDaylightPct(tsMs);
-    readings.push({
-      tsMs,
-      temp,
-      hum,
-      soil: Math.max(20, Math.min(85, soil)),
-      light,
-      lid: temp > 30 || hum > 80 ? 'open' : 'closed',
-      water: i === 31,
-      fert: false,
-      mode: 'auto',
-    });
+    readings.push(sampleAt(tsMs, i === 31));
   }
 
   const events: EventItem[] = [
     {
-      id: 'demo-seed-1',
+      id: 'demo-seed-9',
+      tsMs: nowMs - 10 * 60_000,
+      text: 'Demo simulator active - live greenhouse preview',
+      isAlert: false,
+      read: true,
+      source: 'demo',
+    },
+    {
+      id: 'demo-seed-8',
       tsMs: nowMs - 28 * 60_000,
       text: 'Watering 5 s (soil 34%)',
       isAlert: false,
@@ -180,9 +185,57 @@ export function generateDemoSeedHistory(nowMs = Date.now()): {
       source: 'demo',
     },
     {
+      id: 'demo-seed-7',
+      tsMs: nowMs - 3 * 3600_000,
+      text: 'ALERT: high humidity spike (83%) - vent engaged',
+      isAlert: true,
+      read: true,
+      source: 'demo',
+    },
+    {
+      id: 'demo-seed-6',
+      tsMs: nowMs - 5 * 3600_000,
+      text: 'Watering 5 s (soil 33%)',
+      isAlert: false,
+      read: true,
+      source: 'demo',
+    },
+    {
+      id: 'demo-seed-5',
+      tsMs: nowMs - 9 * 3600_000,
+      text: 'Lid closed (26.7C, 68% humidity)',
+      isAlert: false,
+      read: true,
+      source: 'demo',
+    },
+    {
+      id: 'demo-seed-4',
+      tsMs: nowMs - 11 * 3600_000,
+      text: 'Lid opened (30.4C, 78% humidity)',
+      isAlert: false,
+      read: true,
+      source: 'demo',
+    },
+    {
+      id: 'demo-seed-3',
+      tsMs: nowMs - 18 * 3600_000,
+      text: 'Watering 5 s (soil 34%)',
+      isAlert: false,
+      read: true,
+      source: 'demo',
+    },
+    {
       id: 'demo-seed-2',
-      tsMs: nowMs - 10 * 60_000,
-      text: 'Demo simulator active - live greenhouse preview',
+      tsMs: nowMs - 2 * 24 * 3600_000,
+      text: 'Fertiliser given for 2 s',
+      isAlert: false,
+      read: true,
+      source: 'demo',
+    },
+    {
+      id: 'demo-seed-1',
+      tsMs: nowMs - 3 * 24 * 3600_000,
+      text: 'Watering 5 s (soil 33%)',
       isAlert: false,
       read: true,
       source: 'demo',
@@ -644,6 +697,52 @@ export function getDemoAmyReply(params: {
   const humStr = t && t.hum !== null ? `${Math.round(t.hum)}%` : 'unknown';
   const soilStr = t ? `${t.soil}%` : 'unknown';
 
+  const trimmedLower = q.trim();
+  if (
+    /^(hi+|hello+|hey+|heya|hiya|yo|sup|what'?s\s+up|good\s+(morning|afternoon|evening)|greetings|namaste|hola)(\s+amy)?[\s!?.]*$/i.test(
+      trimmedLower,
+    )
+  ) {
+    return `Hi! I'm Amy, your Verdant greenhouse assistant. Right now ${plant} is at ${tempStr}, ${humStr} humidity, and ${soilStr} soil moisture. How can I help today?`;
+  }
+
+  if (
+    /^(how\s+are\s+you(\s+doing)?|how'?s\s+it\s+going)(\s+amy)?[\s!?.]*$/i.test(
+      trimmedLower,
+    )
+  ) {
+    return `I'm doing great, thanks for asking! ${plant} is sitting at ${tempStr} with ${soilStr} soil moisture. Need any help with your greenhouse?`;
+  }
+
+  if (
+    /^(who\s+are\s+you|what'?s\s+your\s+name|what\s+can\s+you\s+do)(\s+amy)?[\s!?.]*$/i.test(
+      trimmedLower,
+    ) ||
+    ((!t || t.fault === 'none') && /^help(\s+amy)?[\s!?.]*$/i.test(trimmedLower))
+  ) {
+    return `I'm Amy, Verdant's agronomy assistant! You can ask me how ${plant} is doing, whether to water, why the lid is open, about the grow light, or to explain your settings.`;
+  }
+
+  if (/^(thanks|thank\s+you|thx|ty|appreciate\s+it)(\s+amy)?[\s!?.]*$/i.test(trimmedLower)) {
+    return `You're welcome! Let me know anytime you want to check on ${plant} or tweak your greenhouse settings.`;
+  }
+
+  if (
+    /^(ok|okay|got\s+it|cool|nice|great|awesome|sounds\s+good|alright)(\s+amy)?[\s!?.]*$/i.test(
+      trimmedLower,
+    )
+  ) {
+    return `Awesome! I'm right here if you want to check on ${plant} or adjust anything later.`;
+  }
+
+  if (/^(bye|goodbye|see\s+you|later|good\s+night)(\s+amy)?[\s!?.]*$/i.test(trimmedLower)) {
+    return `See you later! I'll keep an eye on ${plant} for you.`;
+  }
+
+  if (/^(sorry|my\s+bad)(\s+amy)?[\s!?.]*$/i.test(trimmedLower)) {
+    return `No worries at all! What would you like to check on ${plant}?`;
+  }
+
   if (
     t &&
     t.fault !== 'none' &&
@@ -664,6 +763,11 @@ export function getDemoAmyReply(params: {
     return `Your greenhouse is in safety lockout: **${info.title}**.\n- What happened: ${info.whatHappened}\n- What to check: ${info.whatToCheck}\n\nUnplug power before touching any wires. I cannot clear the fault myself — once you have checked everything, press **"I fixed it - restart automatic mode"** on the red banner (or hold the RESET FAULT button on GPIO 23 for 2 seconds).`;
   }
 
+  if (q.includes('grow light') || q.includes('growlight') || q.includes('light') || q.includes('lamp')) {
+    const modeLabel = s.growMode === 0 ? 'Off' : s.growMode === 2 ? 'Always on' : 'Automatic';
+    return `Your grow light is currently ${t?.grow ? 'ON' : 'OFF'} (mode: ${modeLabel}, brightness: ${s.growBright}%). The light sensor reads ${t ? `${t.light}%` : 'unknown'}.`;
+  }
+
   if (q.includes('water') || q.includes('soil') || q.includes('dry')) {
     if (t && t.soil < s.soilDryPct) {
       return `In Demo mode, soil moisture is ${soilStr}, which is below your ${s.soilDryPct}% threshold. You can tap Water Now on the Controls tab to run a ${s.waterSeconds}-second test watering!`;
@@ -678,31 +782,75 @@ export function getDemoAmyReply(params: {
     return `The demo lid is sealed (0°) right now because temperature (${tempStr}) and humidity (${humStr}) are comfortable. You can test opening it on the Controls tab.`;
   }
 
+  if (
+    q.includes('optimi') ||
+    q.includes('tune') ||
+    q.includes('recommend') ||
+    q.includes('suggest') ||
+    q.includes('adjust') ||
+    q.includes('better setting') ||
+    q.includes('improve')
+  ) {
+    const patch: Record<string, number> = {};
+    const lowerPlant = plant.toLowerCase();
+
+    if (lowerPlant.includes('orchid') || lowerPlant.includes('fern') || lowerPlant.includes('monstera')) {
+      const targetTempOpen = s.tempOpenC === 27 ? 28 : 27;
+      patch.tempOpenC = targetTempOpen;
+      patch.tempCloseC = targetTempOpen - 3;
+      patch.humOpenPct = s.humOpenPct === 82 ? 84 : 82;
+      patch.humClosePct = patch.humOpenPct - 10;
+      patch.soilDryPct = s.soilDryPct === 45 ? 48 : 45;
+    } else if (lowerPlant.includes('succulent') || lowerPlant.includes('cactus') || lowerPlant.includes('rosemary')) {
+      const targetTempOpen = s.tempOpenC === 31 ? 30 : 31;
+      patch.tempOpenC = targetTempOpen;
+      patch.tempCloseC = targetTempOpen - 3;
+      patch.humOpenPct = s.humOpenPct === 60 ? 62 : 60;
+      patch.humClosePct = patch.humOpenPct - 10;
+      patch.soilDryPct = s.soilDryPct === 22 ? 25 : 22;
+    } else {
+      // Adaptive botanical tuning based on live readings and current setpoints
+      const targetTempOpen =
+        t && t.temp !== null && t.temp >= 29
+          ? s.tempOpenC === 28 ? 27 : 28
+          : s.tempOpenC === 28 ? 29 : 28;
+      patch.tempOpenC = targetTempOpen;
+      patch.tempCloseC = targetTempOpen - 3;
+
+      const targetHumOpen =
+        t && t.hum !== null && t.hum >= 76
+          ? s.humOpenPct === 76 ? 74 : 76
+          : s.humOpenPct === 75 ? 78 : 75;
+      patch.humOpenPct = targetHumOpen;
+      patch.humClosePct = targetHumOpen - 9;
+
+      patch.soilDryPct = s.soilDryPct === 42 ? 38 : 42;
+      if (s.waterSeconds !== 6) {
+        patch.waterSeconds = 6;
+      }
+    }
+
+    if (params.voiceMode) {
+      return `For ${plant}, I recommend opening the vent at ${patch.tempOpenC} degrees or ${patch.humOpenPct} percent humidity, and watering below ${patch.soilDryPct} percent soil moisture. You can apply these directly from the proposal card.\n\`\`\`settings\n${JSON.stringify(patch)}\n\`\`\``;
+    }
+
+    return `Based on ${plant}'s current readings (${tempStr}, ${humStr} RH, ${soilStr} soil), tightening the vent band to ${patch.tempCloseC}–${patch.tempOpenC}°C and ${patch.humClosePct}–${patch.humOpenPct}% RH will keep transpiration steady while preventing dry-back below ${patch.soilDryPct}% soil moisture.\n\`\`\`settings\n${JSON.stringify(patch)}\n\`\`\``;
+  }
+
   if (q.includes('setting') || q.includes('explain')) {
     const fertDays = Math.round(s.fertEveryHours / 24);
     if (params.voiceMode) {
       return `Your greenhouse opens the lid above ${s.tempOpenC} degrees or ${s.humOpenPct} percent humidity, waters for ${s.waterSeconds} seconds below ${s.soilDryPct} percent soil moisture, and doses fertiliser every ${fertDays} days.`;
     }
-    return `Here is how your greenhouse setpoints work:\n- Lid opens above ${s.tempOpenC}°C or ${s.humOpenPct}% humidity, and closes below ${s.tempCloseC}°C and ${s.humClosePct}%.\n- Water pump runs for ${s.waterSeconds} s whenever soil drops below ${s.soilDryPct}%.\n- Fertiliser doses for ${s.fertSeconds} s every ${fertDays} days.\n\nTry tweaking a preset stage or sign in with Google to chat with live Gemini Amy!`;
+    return `Here is how your greenhouse setpoints work:\n- Lid opens above ${s.tempOpenC}°C or ${s.humOpenPct}% humidity, and closes below ${s.tempCloseC}°C and ${s.humClosePct}%.\n- Water pump runs for ${s.waterSeconds} s whenever soil drops below ${s.soilDryPct}%.\n- Fertiliser doses for ${s.fertSeconds} s every ${fertDays} days.\n\nAsk me to "recommend optimal setpoints" anytime and I'll prepare a one-click adjustment card for you.`;
   }
 
-  if (q.includes('health') || q.includes('doing') || q.includes('how')) {
+  if (q.includes('health') || q.includes('doing') || q.includes('plant')) {
     const plantPrompt = params.plantName.trim()
       ? `${plant} looks happy in Demo mode!`
       : 'Your demo greenhouse looks healthy! (Tip: type what plant you are growing in the bar above.)';
     return `${plantPrompt} Air is ${tempStr}, humidity is ${humStr}, soil moisture is ${soilStr}, and the lid is ${t?.lid === 'open' ? 'open (90°)' : 'sealed (0°)'}. Sign in with Google when your real ESP32 is ready for live Gemini agronomy advice.`;
   }
 
-  return `You are in Demo mode (no server or login needed). Right now the simulated greenhouse reads ${tempStr}, ${humStr} humidity, and ${soilStr} soil moisture. Ask me about watering, the lid, or your settings, or sign in with Google for live Gemini answers!`;
-}
-
-export function getDemoLeafPhotoResult(plantName: string): PhotoCheckResult {
-  const label = plantName.trim() || 'your plant';
-  return {
-    whatISee: `Demo preview only — photo analysis runs locally without sending images to the server. Your selected photo for ${label} loaded cleanly.`,
-    likelyCauses:
-      'In live signed-in mode, Amy inspects leaf colour, spots, and wilting alongside real ESP32 temperature, humidity, and soil moisture.',
-    whatToTry:
-      'Sign in with an approved Google account to run a real Gemini leaf check on your greenhouse plants.',
-  };
+  return `I'm sorry, I couldn't understand that. You can ask me how ${plant} is doing, whether to water, why the lid is open, or to recommend optimal setpoints!`;
 }

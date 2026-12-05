@@ -1,10 +1,17 @@
 import type {
+  AmySuggestionRecord,
   ChatMessage,
+  PumpFlowRates,
+  ReservoirConfig,
   StageProfile,
   TempUnit,
   ThemePreference,
   VoiceSettings,
 } from '../types/greenhouse';
+import {
+  clampReservoirConfig,
+  sanitizeSettingsPatch,
+} from './greenhouseRules';
 
 const KEYS = {
   legacyConn: 'gg_v2_conn',
@@ -21,10 +28,15 @@ const KEYS = {
   notifications: 'gg_v2_notifications',
   browserNotifications: 'gg_v3_browser_notifications',
   alertSound: 'gg_v3_alert_sound',
+  pumpFlowRates: 'gg_v3_pump_flow_rates',
+  pumpHoldToConfirm: 'gg_v3_pump_hold_to_confirm',
+  reservoirConfig: 'gg_v3_reservoir_config',
+  amySuggestions: 'gg_v3_amy_suggestions',
 } as const;
 
 const MAX_CHAT = 10;
 const MAX_READ_ALERT_IDS = 150;
+const MAX_AMY_SUGGESTIONS = 25;
 
 function readJson<T>(key: string, fallback: T): T {
   try {
@@ -110,9 +122,9 @@ export function loadThemePreference(): ThemePreference {
   try {
     const val = localStorage.getItem(KEYS.theme);
     if (val === 'dark' || val === 'light' || val === 'system') return val;
-    return 'dark';
+    return 'light';
   } catch {
-    return 'dark';
+    return 'light';
   }
 }
 
@@ -223,4 +235,111 @@ export function saveAlertSoundEnabled(enabled: boolean): void {
   } catch {
     // ignore
   }
+}
+
+export function loadPumpFlowRates(): PumpFlowRates {
+  const parsed = readJson<Partial<PumpFlowRates>>(KEYS.pumpFlowRates, {});
+  const waterMlPerSec =
+    typeof parsed.waterMlPerSec === 'number' &&
+    Number.isFinite(parsed.waterMlPerSec) &&
+    parsed.waterMlPerSec >= 1 &&
+    parsed.waterMlPerSec <= 500
+      ? Number(parsed.waterMlPerSec.toFixed(1))
+      : 20;
+  const fertMlPerSec =
+    typeof parsed.fertMlPerSec === 'number' &&
+    Number.isFinite(parsed.fertMlPerSec) &&
+    parsed.fertMlPerSec >= 0.5 &&
+    parsed.fertMlPerSec <= 200
+      ? Number(parsed.fertMlPerSec.toFixed(1))
+      : 5;
+  return { waterMlPerSec, fertMlPerSec };
+}
+
+export function savePumpFlowRates(rates: PumpFlowRates): void {
+  writeJson(KEYS.pumpFlowRates, {
+    waterMlPerSec: Math.min(500, Math.max(1, Number(rates.waterMlPerSec.toFixed(1)))),
+    fertMlPerSec: Math.min(200, Math.max(0.5, Number(rates.fertMlPerSec.toFixed(1)))),
+  });
+}
+
+export function loadPumpHoldToConfirm(): boolean {
+  try {
+    const val = localStorage.getItem(KEYS.pumpHoldToConfirm);
+    return val === 'false' ? false : true;
+  } catch {
+    return true;
+  }
+}
+
+export function savePumpHoldToConfirm(enabled: boolean): void {
+  try {
+    localStorage.setItem(KEYS.pumpHoldToConfirm, String(enabled));
+  } catch {
+    // ignore
+  }
+}
+
+export function loadReservoirConfig(): ReservoirConfig {
+  const parsed = readJson<Partial<ReservoirConfig>>(KEYS.reservoirConfig, {});
+  return clampReservoirConfig(parsed);
+}
+
+export function saveReservoirConfig(config: ReservoirConfig): void {
+  writeJson(KEYS.reservoirConfig, clampReservoirConfig(config));
+}
+
+export function loadAmySuggestions(): AmySuggestionRecord[] {
+  const list = readJson<unknown>(KEYS.amySuggestions, []);
+  if (!Array.isArray(list)) return [];
+  const valid: AmySuggestionRecord[] = [];
+  for (const item of list) {
+    if (!item || typeof item !== 'object') continue;
+    const raw = item as Record<string, unknown>;
+    if (
+      typeof raw.id !== 'string' ||
+      !raw.id ||
+      (raw.status !== 'applied' &&
+        raw.status !== 'reverted' &&
+        raw.status !== 'dismissed')
+    ) {
+      continue;
+    }
+    const proposed = sanitizeSettingsPatch(raw.proposed);
+    const previous = sanitizeSettingsPatch(raw.previous);
+    if (
+      Object.keys(proposed).length === 0 ||
+      Object.keys(previous).length === 0
+    ) {
+      continue;
+    }
+    const createdAtMs =
+      typeof raw.createdAtMs === 'number' && Number.isFinite(raw.createdAtMs)
+        ? raw.createdAtMs
+        : Date.now();
+    const updatedAtMs =
+      typeof raw.updatedAtMs === 'number' && Number.isFinite(raw.updatedAtMs)
+        ? raw.updatedAtMs
+        : createdAtMs;
+    valid.push({
+      id: raw.id.slice(0, 128),
+      status: raw.status,
+      plantName: typeof raw.plantName === 'string' ? raw.plantName.slice(0, 100) : '',
+      summary: typeof raw.summary === 'string' ? raw.summary.slice(0, 300) : '',
+      actorEmail:
+        typeof raw.actorEmail === 'string' ? raw.actorEmail.slice(0, 254) : '',
+      actorName: typeof raw.actorName === 'string' ? raw.actorName.slice(0, 100) : '',
+      proposed,
+      previous,
+      createdAtMs,
+      updatedAtMs,
+    });
+  }
+  return valid
+    .sort((a, b) => b.createdAtMs - a.createdAtMs)
+    .slice(0, MAX_AMY_SUGGESTIONS);
+}
+
+export function saveAmySuggestions(records: AmySuggestionRecord[]): void {
+  writeJson(KEYS.amySuggestions, records.slice(0, MAX_AMY_SUGGESTIONS));
 }
